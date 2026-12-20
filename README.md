@@ -18,13 +18,17 @@ On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image 
 
 ## Features
 
+- **Zero-Overhead VEH Crash Guards (`crash_guards=1`):** Exact byte-verified recovery handlers for 3 recurring retail build `1.0.2.1` crashes:
+  - `+0x8F67E7` (`0x80000003` `int3` when the lock-free pool temporarily exhausts in dense cities) → redirects cleanly to its `void` epilogue (`+0x8F670C`).
+  - `+0x51363C4` (`0xc0000005` null read `[rax+0x20]` during startup/streaming races) → redirects to its empty-table exit (`+0x5136730`).
+  - `+0x5247A9B` (`0xc0000005` null vtable read `[rax+0x38]` on freed slots) → advances cleanly to the next loop entry (`+0x5247AB8`).
+- **Dynamic City AI & Traffic Governor (`city_adaptive_ai=1`):** Monitors live EMA frame time and smoothly scales ambient ped/vehicle density globals (`+0x6DD5880` / `+0xA4A7D14`) under heavy city load, restoring 100% density automatically in lighter areas (zero conflict with VODKA's own hooks).
 - **Critical-Path Thread Priority Boost:** Temporarily raises OS thread priority (`THREAD_PRIORITY_ABOVE_NORMAL`) around GTA VI's heaviest single-thread render phases (`phase 1: lighting` and `phase 11: scene_water`) and restores it immediately afterward—zero visual tradeoff.
-- **Lock-Free Per-Phase Render Profiler:** Set `profile_log=1` in `VOptimize.ini` to log real per-phase CPU recording time (`ms/frame`), max spike, call counts, and skips every 5 seconds to `VOptimize.log`.
+- **Lock-Free Per-Phase Render Profiler:** Set `profile_log=1` in `VOptimize.ini` to log real per-phase CPU recording time (`ms/frame`), max spike, call counts, skips, AI scale, and crash-guard recovery counts every 5 seconds to `VOptimize.log`.
 - **Configurable Temporal Render-Phase Caching & Round-Robin Time-Slicing:**
-  - `quality` (default) & `balanced`: **Zero-lighting-artifact modes**—keep all shadows, local lights, reflections, mirrors, and `phase 78` running every frame (`1x`), while applying critical-path priority boost (and caching non-lighting secondary passes in `balanced`).
-  - `performance` & `custom`: Opt-in staggered temporal caching for distant sun shadow cascades, reflections, and round-robin `paraboloid_shadows` time-slicing for users who want maximum FPS and are willing to accept occasional shadow reprojection artifacts.
+  - `quality` (default) & `balanced`: **Zero-lighting-artifact modes**—keep all shadows, local lights, reflections, mirrors, and `phase 78` running every frame (`1x`).
+  - `performance` & `custom`: Opt-in staggered temporal caching for distant sun shadow cascades, reflections, and round-robin `paraboloid_shadows` time-slicing.
 - **Live Config Hot-Reload:** Edit `VOptimize.ini` while the game is running—changes apply automatically every ~2 seconds with no restart.
-- **Optional Adaptive Frame-Time Governor:** Only engages temporal throttling when real frame time exceeds `adaptive_target_ms`.
 
 ## Installation
 
