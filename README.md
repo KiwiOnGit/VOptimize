@@ -16,15 +16,15 @@
 
 On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image in memory (Xbox Series retail build `1.0.2.1` / `930.048.020`), verifies exact machine-code signatures, and installs its optimizations.
 
-## Features (`v0.8.0`)
+## Features (`v0.9.0`)
 
-- **Low-Latency & Zero-Stall Submission Suite (`low_latency=1`):** Sets `LARP_PRESENT_MAX_INFLIGHT=2` (cuts queued present buffer from 3 → 2 frames for lower input delay), `LARP_REFLEX_CPU_SLEEP=never` (removes unnecessary Reflex CPU-bound sleep spikes while keeping FG pacing), and `LARP_OPT_FEED_UNLOCKED=0` (eliminates `~4.5 ms` fed-graphics-heap submission wait stalls, cutting CPU prep time by 37%).
-- **Built-In RT Disable Toggle (`disable_rt=1`):** Sets `LARP_RT=off` synchronously inside `DllMain` *before* VODKA initializes the GPU—so turning off ray tracing works directly from `VOptimize.ini` even when launching through the normal VODKA Launcher (which otherwise forces RT on). Set `disable_rt=0` in `VOptimize.ini` anytime to re-enable RT.
-- **Automatic Multi-Core Recording Workers (`subrender_workers=7`):** Automatically sets `LARP_SUBRENDER_WORKERS=7` (and `LARP_ADAPTIVE_MIP_LIMITS=1`) before VODKA starts, unlocking 7 parallel recording workers on multi-core PCs instead of Xbox's 5.
-- **Tiered Critical-Path Scheduling + High-Res Timer + EcoQoS Off (`thread_boost=1`):** Sets `HIGH_PRIORITY_CLASS`, disables OS execution-speed power throttling (`ProcessPowerThrottling` / EcoQoS off), sets `NtSetTimerResolution` (1.00 ms under Wine / 0.50 ms on Windows), promotes all render-recording workers to `ABOVE_NORMAL` once via `thread_local`, and elevates critical-path `phase 1 (lighting)` & `phase 11 (scene_water)` to `HIGHEST`.
+- **Low-Latency & Zero-Stall Submission Suite (`low_latency=1`):** Sets `LARP_PRESENT_MAX_INFLIGHT=2`, `LARP_REFLEX=boost` (holds highest GPU boost clock + lowest input delay), `LARP_REFLEX_CPU_SLEEP=never`, `LARP_OPT_FEED_UNLOCKED=0`, and `LARP_ALLOCATOR_RESETS=0` (eliminates periodic Wine command-allocator teardown hitches), slashing CPU prep time down to **`4.2 ms`** (down 71% from `14.4 ms`).
+- **Built-In RT Disable Toggle (`disable_rt=1`):** Sets `LARP_RT=off` synchronously inside `DllMain` *before* VODKA initializes the GPU—works even when launching through the normal VODKA Launcher. Set `disable_rt=0` in `VOptimize.ini` anytime to re-enable RT.
+- **CPU-Core Auto-Scaling (`subrender_workers=0`):** Automatically detects CPU core count via `GetSystemInfo` and scales recording workers to **8** on 8+ core CPUs (`6` on 6-core, `5` on 4-core) alongside `LARP_ADAPTIVE_MIP_LIMITS=1`.
+- **Tiered Critical-Path Scheduling + High-Res Timer + EcoQoS Off (`thread_boost=1`):** Sets `HIGH_PRIORITY_CLASS`, disables OS priority-boost inversion (`SetProcessPriorityBoost(FALSE)`) & EcoQoS power throttling, sets `NtSetTimerResolution`, promotes all render-recording workers to `ABOVE_NORMAL` once via `thread_local`, and elevates critical-path `phase 1 (lighting)` & `phase 11 (scene_water)` to `HIGHEST`.
 - **Recursive Lock Spin-Backoff (`+0xA7C3EE → +0x6180`, `lock_backoff=1`):** Yields contended recursive-lock spin loops after 64 unchanged spins instead of burning a full CPU core and starving the lock holder.
 - **Root-Cause Pool Capacity Expander (`+0x5ADA1A2`):** Expands the 3-slot lock-free pool (`0x1499aad38`, `elem_size=0x9660`) to **6 slots** at initialization time so dense cities do not overflow into the `+0x8F67E7` `int3` trap.
-- **Zero-Overhead VEH Crash Guards (`crash_guards=1`):** Exact byte-verified recovery handlers for `+0x8F67E7` (pool overflow `int3` → `+0x8F670C`), `+0x51363C4` (startup/streaming null read `0x20` → `+0x5136730`), and `+0x5247A9B` (null vtable read `0x38` → `+0x5247AB8`).
+- **Zero-Overhead VEH Crash Guards (`crash_guards=1`):** Exact byte-verified recovery handlers for `+0x8F67E7`, `+0x51363C4`, and `+0x5247A9B`.
 - **Per-Frame Mip/Texture Streaming Job Booster (`+0x9C3E1C0`, `streaming_job_boost=1`):** Doubles writable per-frame mip streaming job caps (`[128, 512, 1024] → [256, 1024, 1024]`) when not memory-starved (`+0x98D26D0`).
 - **Lock-Free Per-Phase Profiler (`profile_log=1`):** Optional per-phase CPU `ms/frame` breakdown logged to `VOptimize.log` every 5 seconds.
 
@@ -36,7 +36,8 @@ On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image 
 | Before `v0.6.0` (RT ON, `5` workers) | 15.42 | 15.50 | 14.60 | ~31 FPS | 14.4 / 11.7 ms | 5,917 MiB | `rc=124, xids=0, errs=0` |
 | `VOptimize v0.6.0` (RT ON, `7` workers) | 17.74 (+15.0%) | 17.80 | 16.20 | ~35.5 FPS | 14.2 / 9.5 ms | 5,917 MiB | `rc=124, xids=0, errs=0` |
 | `VOptimize v0.7.0` (`disable_rt=1`) | 21.40 (+38.8%) | 20.85 | 20.40 | ~42.8 FPS | 7.6 / 0.2 ms | 5,704 MiB | `rc=124, xids=0, errs=0` |
-| **`VOptimize v0.8.0` (`low_latency=1`)** | **22.64 (+46.8%)** | **21.90** | **20.60** | **~45.3 FPS** | **4.8 / 0.2 ms** | **5,775 MiB** | **`rc=124, xids=0, errs=0`** |
+| `VOptimize v0.8.0` (`low_latency=1`) | 22.64 (+46.8%) | 21.90 | 20.60 | ~45.3 FPS | 4.8 / 0.2 ms | 5,775 MiB | `rc=124, xids=0, errs=0` |
+| **`VOptimize v0.9.0` (auto 8w + Reflex Boost)** | **22.53 (+46.1%)** | **22.20** | **21.00** | **~45 FPS (42 P10)** | **4.2 / 0.5 ms** | **5,737 MiB** | **`rc=124, xids=0, errs=0`** |
 
 ## Installation
 

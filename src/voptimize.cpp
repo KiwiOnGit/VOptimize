@@ -166,17 +166,17 @@ void write_default_ini_if_missing() {
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Low-Latency, Performance, Streaming & Stability Mod (v0.8.0)\n"
+        "; VOptimize.ini — GTA VI Low-Latency, Performance, Streaming & Stability Mod (v0.9.0)\n"
         "; Changes hot-reload automatically every ~2 seconds (disable_rt / subrender_workers / low_latency apply on launch).\n"
         "\n"
         "[general]\n"
         "enabled=1\n"
         "disable_rt=1            ; 1 = forces LARP_RT=off (even via VODKA Launcher!), 0 = keep RT on\n"
-        "subrender_workers=7     ; Parallel render-recording threads (5=stock, 6-8=multi-core PC)\n"
-        "low_latency=1           ; Cuts present queue to 2, disables Reflex CPU-sleep stalls & heapfeed wait stalls\n"
+        "subrender_workers=0     ; 0 = auto-scale to CPU cores (8 on 8+ cores, 6 on 6-core), or explicit 5..8\n"
+        "low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, REFLEX_CPU_SLEEP=never, OPT_FEED_UNLOCKED=0, ALLOCATOR_RESETS=0\n"
         "crash_guards=1          ; Root 3->6 pool expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B\n"
         "streaming_job_boost=1   ; Doubles per-frame mip/texture streaming job caps when not starved\n"
-        "thread_boost=1          ; 0.5ms timer + HIGH priority + tiered worker boost + disable power throttling\n"
+        "thread_boost=1          ; 0.5ms timer + HIGH priority + tiered worker boost + EcoQoS off\n"
         "lock_backoff=1          ; Yields contended recursive-lock spin loops (+0xA7C3EE) instead of burning CPU\n"
         "profile_log=0           ; Set to 1 to log per-phase ms/frame telemetry to VOptimize.log\n"
     );
@@ -198,6 +198,7 @@ void enable_high_res_timer_and_priority() {
     if (SetPriorityClass(proc, HIGH_PRIORITY_CLASS)) {
         log_msg("SCHED: Process priority class elevated to HIGH_PRIORITY_CLASS");
     }
+    SetProcessPriorityBoost(proc, FALSE);
     // Disable Windows EcoQoS / execution-speed power throttling for the entire game process
     PROCESS_POWER_THROTTLING_STATE pts{};
     pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
@@ -523,7 +524,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v0.8.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v0.9.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -604,7 +605,13 @@ void apply_early_env_overrides() {
         log_msg("RT: disable_rt=1 -> set LARP_RT=off before VODKA GPU init (works even from VODKA Launcher)");
     }
 
-    const int workers = GetPrivateProfileIntA("general", "subrender_workers", 7, g_ini_path);
+    int workers = GetPrivateProfileIntA("general", "subrender_workers", 0, g_ini_path);
+    if (workers == 0) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        DWORD cores = si.dwNumberOfProcessors;
+        workers = (cores >= 8) ? 8 : (cores >= 6 ? 6 : 5);
+    }
     if (workers >= 6 && workers <= 8) {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%d", workers);
@@ -618,9 +625,11 @@ void apply_early_env_overrides() {
 
     if (GetPrivateProfileIntA("general", "low_latency", 1, g_ini_path) != 0) {
         SetEnvironmentVariableA("LARP_PRESENT_MAX_INFLIGHT", "2");
+        SetEnvironmentVariableA("LARP_REFLEX", "boost");
         SetEnvironmentVariableA("LARP_REFLEX_CPU_SLEEP", "never");
         SetEnvironmentVariableA("LARP_OPT_FEED_UNLOCKED", "0");
-        log_msg("LATENCY: low_latency=1 -> PRESENT_MAX_INFLIGHT=2, REFLEX_CPU_SLEEP=never, OPT_FEED_UNLOCKED=0");
+        SetEnvironmentVariableA("LARP_ALLOCATOR_RESETS", "0");
+        log_msg("LATENCY: low_latency=1 -> INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0, ALLOC_RESETS=0");
     }
 }
 
