@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v0.5.0 — Native Code-Level Performance, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v0.6.0 — Native Zero-Visual-Loss Performance, Streaming & Stability Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
-// Zero settings downgrades, zero density lowering, zero shadow/lighting skipping by default.
 //
-// Verified Engine Optimizations & Fixes:
-//  1. Root-Cause Pool Capacity Expander (+0x5ADA1A2 -> pool_init for 0x1499aad38):
+// 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
+//  1. High-Resolution 0.5 ms Timer (NtSetTimerResolution) + Process Priority Elevation:
+//       - Eliminates 1-15 ms Wine/Windows timer-wakeup overshoot on frame pacing & Reflex sleeps.
+//  2. Zero-Syscall Persistent Render-Worker Thread Priority Elevation (+0x43C3890):
+//       - Promotes every render-recording worker thread once via thread_local (0 per-frame syscalls)
+//         so background threads (decompression, audio, desktop) never preempt render workers mid-frame.
+//  3. Recursive Lock Contention Backoff (+0xA7C3EE -> +0x6180):
+//       - Prevents contended recursive-lock spin loops from burning 100% of a core and starving lock holders.
+//  4. Root-Cause Pool Capacity Expander (+0x5ADA1A2 -> pool_init for 0x1499aad38):
 //       - Doubles the 3-slot lock-free pool (elem=0x9660) to 6 slots at init time so dense cities
 //         do not overflow into the +0x8F67E7 int3 trap.
-//  2. Zero-Overhead VEH Crash Guards (exact byte-verified):
-//       - +0x8F67E7  (0x80000003 int3 pool overflow fallback -> clean void epilogue +0x8F670C)
-//       - +0x51363C4 (0xc0000005 null read [rax+0x20] startup/streaming race -> empty-table exit +0x5136730)
-//       - +0x5247A9B (0xc0000005 null vtable read [rax+0x38] freed slot -> loop next-entry +0x5247AB8)
-//  3. Per-Frame Texture/Mip Streaming Job Booster (+0x9C3E1C0, 3x u32 job limits):
-//       - Doubles GTA VI's internal per-frame mip streaming job limits when not memory-starved
-//         (monitored via g_mem_stream_starved at +0x98D26D0) to accelerate city texture/model loading.
-//  4. Critical-Path Thread Priority Boost (+0x43C3890 frame_render_phase_invoke):
-//       - Temporarily boosts OS thread priority for single-thread heavy phases (phase 1 lighting &
-//         phase 11 scene_water) and restores it immediately on exit.
-//  5. Optional Lock-Free Per-Phase Profiler (profile_log=1) & Live VOptimize.ini Hot-Reload.
+//  5. Verified Zero-Overhead VEH Crash Guards (+0x8F67E7, +0x51363C4, +0x5247A9B).
+//  6. Per-Frame Mip/Texture Streaming Job Booster (+0x9C3E1C0, monitored via +0x98D26D0).
 
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -46,6 +43,11 @@ constexpr uintptr_t RVA_POOL_INIT_CALL      = 0x5ADA1A2;
 constexpr uintptr_t RVA_POOL_INIT_TARGET    = 0x16CBE00;
 constexpr uint8_t SIG_POOL_INIT_CALL[5]     = { 0xE8, 0x59, 0x1C, 0xBF, 0xFB };
 
+// Recursive lock spin-retry backoff (+0xA7C3EE -> call +0x6180)
+constexpr uintptr_t RVA_LOCK_WAIT_CALL      = 0x0A7C3EE;
+constexpr uintptr_t RVA_LOCK_WAIT_TARGET    = 0x0006180;
+constexpr uint8_t SIG_LOCK_WAIT_CALL[5]     = { 0xE8, 0x8D, 0x9D, 0x58, 0xFF };
+
 // VEH Crash Guards (verified retail build 1.0.2.1)
 constexpr uintptr_t RVA_CRASH_POOL_INT3     = 0x08F67E7;
 constexpr uintptr_t RVA_CRASH_POOL_EPILOGUE = 0x08F670C;
@@ -60,8 +62,8 @@ constexpr uintptr_t RVA_CRASH_NULL38_NEXT   = 0x5247AB8;
 constexpr uint8_t SIG_CRASH_NULL38[7]       = { 0x48, 0x8B, 0x40, 0x38, 0x48, 0x39, 0xC8 };
 
 // Verified writable mip/texture streaming globals (larp_game::hooks::MipCounts)
-constexpr uintptr_t RVA_MIP_JOB_LIMITS      = 0x9C3E1C0; // 3x uint32_t per-frame streaming job caps
-constexpr uintptr_t RVA_MEM_STREAM_STARVED  = 0x98D26D0; // uint8_t starved flag
+constexpr uintptr_t RVA_MIP_JOB_LIMITS      = 0x9C3E1C0;
+constexpr uintptr_t RVA_MEM_STREAM_STARVED  = 0x98D26D0;
 
 constexpr size_t MAX_PHASES = 256;
 
@@ -80,7 +82,11 @@ struct PhaseStats {
 };
 
 using PoolInitFn = void* (__fastcall*)(void* self, uint32_t count, uint32_t elem_size);
+using LockWaitFn = uint8_t (__fastcall*)(uintptr_t sem, uint32_t count, uint64_t* snap);
+using NtSetTimerResolutionFn = LONG (NTAPI*)(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution);
+
 PoolInitFn g_orig_pool_init = nullptr;
+LockWaitFn g_orig_lock_wait = nullptr;
 
 std::atomic<uintptr_t> g_game_base{0};
 std::atomic<bool> g_guard_pool_ok{false};
@@ -89,18 +95,20 @@ std::atomic<bool> g_guard_null38_ok{false};
 std::atomic<uint64_t> g_recovered_pool{0};
 std::atomic<uint64_t> g_recovered_null20{0};
 std::atomic<uint64_t> g_recovered_null38{0};
+std::atomic<uint64_t> g_lock_yields{0};
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_crash_guards{true};
 std::atomic<bool> g_streaming_boost{true};
-std::atomic<bool> g_critical_boost{true};
+std::atomic<bool> g_thread_boost{true};
+std::atomic<bool> g_lock_backoff{true};
 std::atomic<bool> g_profile_log{false};
 
 std::atomic<uint64_t> g_frame_num{0};
+std::atomic<uint32_t> g_boosted_workers{0};
 std::atomic<bool> g_running{true};
 PhaseStats g_stats[MAX_PHASES];
 
-// Streaming job limits state
 bool g_mip_limits_captured = false;
 uint32_t g_orig_mip_limits[3] = {0, 0, 0};
 
@@ -126,6 +134,7 @@ const char* phase_name(uint32_t id) {
         case 62: return "begin_frame_draws";
         case 64: return "end_frame_draws";
         case 65: return "gbuf_depth_prepass";
+        case 67: return "gbuf_subpass_67";
         case 69: return "gbuf_batch_lod";
         case 74: return "gbuf_decals";
         case 76: return "gbuf_trees";
@@ -157,15 +166,16 @@ void write_default_ini_if_missing() {
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Code-Level Performance, Streaming & Stability Mod (v0.5.0)\n"
+        "; VOptimize.ini — GTA VI Zero-Visual-Loss Performance, Streaming & Stability Mod (v0.6.0)\n"
         "; Zero settings downgrades, zero density lowering, zero shadow/lighting skipping.\n"
         "; Changes hot-reload automatically every ~2 seconds.\n"
         "\n"
         "[general]\n"
         "enabled=1\n"
-        "crash_guards=1          ; Root pool capacity expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B\n"
+        "crash_guards=1          ; Root 3->6 pool expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B\n"
         "streaming_job_boost=1   ; Doubles per-frame mip/texture streaming job caps when not starved\n"
-        "critical_phase_boost=1  ; Boosts thread priority on critical-path lighting/scene phases\n"
+        "thread_boost=1          ; 0.5ms timer + HIGH priority + persistent render-worker priority boost\n"
+        "lock_backoff=1          ; Yields contended recursive-lock spin loops (+0xA7C3EE) instead of burning CPU\n"
         "profile_log=0           ; Set to 1 to log per-phase ms/frame telemetry to VOptimize.log\n"
     );
     std::fclose(f);
@@ -175,8 +185,26 @@ void load_ini() {
     g_enabled.store(GetPrivateProfileIntA("general", "enabled", 1, g_ini_path) != 0, std::memory_order_relaxed);
     g_crash_guards.store(GetPrivateProfileIntA("general", "crash_guards", 1, g_ini_path) != 0, std::memory_order_relaxed);
     g_streaming_boost.store(GetPrivateProfileIntA("general", "streaming_job_boost", 1, g_ini_path) != 0, std::memory_order_relaxed);
-    g_critical_boost.store(GetPrivateProfileIntA("general", "critical_phase_boost", 1, g_ini_path) != 0, std::memory_order_relaxed);
+    g_thread_boost.store(GetPrivateProfileIntA("general", "thread_boost", 1, g_ini_path) != 0, std::memory_order_relaxed);
+    g_lock_backoff.store(GetPrivateProfileIntA("general", "lock_backoff", 1, g_ini_path) != 0, std::memory_order_relaxed);
     g_profile_log.store(GetPrivateProfileIntA("general", "profile_log", 0, g_ini_path) != 0, std::memory_order_relaxed);
+}
+
+void enable_high_res_timer_and_priority() {
+    if (!g_thread_boost.load(std::memory_order_relaxed)) return;
+    if (SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
+        log_msg("SCHED: Process priority class elevated to HIGH_PRIORITY_CLASS");
+    }
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (ntdll) {
+        auto fn = reinterpret_cast<NtSetTimerResolutionFn>(GetProcAddress(ntdll, "NtSetTimerResolution"));
+        if (fn) {
+            ULONG cur = 0;
+            if (fn(5000, TRUE, &cur) == 0) {
+                log_msg("SCHED: High-resolution timer set to %.2f ms (requested 0.50 ms)", static_cast<double>(cur) / 10000.0);
+            }
+        }
+    }
 }
 
 void* __fastcall hook_pool_init_0x9660(void* self, uint32_t count, uint32_t elem_size) {
@@ -187,6 +215,40 @@ void* __fastcall hook_pool_init_0x9660(void* self, uint32_t count, uint32_t elem
                 count, new_count, elem_size);
     }
     return g_orig_pool_init(self, new_count, elem_size);
+}
+
+// Contended recursive-lock backoff wrapper for +0xA7C3EE -> +0x6180
+uint8_t __fastcall hook_lock_wait_backoff(uintptr_t sem, uint32_t count, uint64_t* snap) {
+    thread_local uintptr_t tl_last_sem = 0;
+    thread_local uint64_t tl_last_val = 0;
+    thread_local uint32_t tl_spins = 0;
+
+    uint64_t before = snap ? *snap : 0;
+    uint8_t ok = g_orig_lock_wait(sem, count, snap);
+    if (ok) {
+        tl_spins = 0;
+        return ok;
+    }
+    if (!g_lock_backoff.load(std::memory_order_relaxed)) return 0;
+
+    uint64_t after = snap ? *snap : 0;
+    if (sem == tl_last_sem && before == after && after == tl_last_val) {
+        tl_spins++;
+        if (tl_spins >= 64) {
+            g_lock_yields.fetch_add(1, std::memory_order_relaxed);
+            if (tl_spins < 256) {
+                SwitchToThread();
+            } else {
+                Sleep(1);
+                tl_spins = 128;
+            }
+        }
+    } else {
+        tl_last_sem = sem;
+        tl_last_val = after;
+        tl_spins = 0;
+    }
+    return 0;
 }
 
 LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
@@ -222,22 +284,21 @@ LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
 
 void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
     if (!phase || !phase->fn) return;
+
+    // Zero-syscall persistent priority boost for every render-recording worker thread
+    thread_local bool tl_promoted = false;
+    if (!tl_promoted && g_thread_boost.load(std::memory_order_relaxed)) {
+        tl_promoted = true;
+        HANDLE th = GetCurrentThread();
+        if (GetThreadPriority(th) < THREAD_PRIORITY_ABOVE_NORMAL) {
+            SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        g_boosted_workers.fetch_add(1, std::memory_order_relaxed);
+    }
+
     const uint32_t id = phase->id;
     if (id == 62) {
         g_frame_num.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    int saved_prio = THREAD_PRIORITY_ERROR_RETURN;
-    HANDLE cur_thread = nullptr;
-    if ((id == 1 || id == 11) && g_enabled.load(std::memory_order_relaxed) &&
-        g_critical_boost.load(std::memory_order_relaxed)) {
-        cur_thread = GetCurrentThread();
-        saved_prio = GetThreadPriority(cur_thread);
-        if (saved_prio != THREAD_PRIORITY_ERROR_RETURN && saved_prio < THREAD_PRIORITY_ABOVE_NORMAL) {
-            SetThreadPriority(cur_thread, THREAD_PRIORITY_ABOVE_NORMAL);
-        } else {
-            saved_prio = THREAD_PRIORITY_ERROR_RETURN;
-        }
     }
 
     const bool do_prof = g_profile_log.load(std::memory_order_relaxed) && (id < MAX_PHASES);
@@ -255,10 +316,6 @@ void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
         uint64_t cur_max = g_stats[id].max_ticks.load(std::memory_order_relaxed);
         while (dt > cur_max && !g_stats[id].max_ticks.compare_exchange_weak(cur_max, dt, std::memory_order_relaxed)) {}
     }
-
-    if (saved_prio != THREAD_PRIORITY_ERROR_RETURN && cur_thread) {
-        SetThreadPriority(cur_thread, saved_prio);
-    }
 }
 
 bool safe_read(uintptr_t addr, void* out, size_t n) {
@@ -275,20 +332,20 @@ bool is_writable_data(uintptr_t addr) {
 }
 
 void update_streaming_job_limits(uintptr_t base) {
-    if (g_frame_num.load(std::memory_order_relaxed) < 150) return;
+    if (g_frame_num.load(std::memory_order_relaxed) < 120) return;
     const uintptr_t lim_addr = base + RVA_MIP_JOB_LIMITS;
     const uintptr_t stv_addr = base + RVA_MEM_STREAM_STARVED;
     if (!is_writable_data(lim_addr)) return;
 
     uint32_t* lim = reinterpret_cast<uint32_t*>(lim_addr);
     if (!g_mip_limits_captured) {
-        if (lim[0] > 0 && lim[0] <= 256 && lim[1] > 0 && lim[1] <= 256 && lim[2] > 0 && lim[2] <= 256) {
-            g_orig_mip_limits[0] = lim[0];
-            g_orig_mip_limits[1] = lim[1];
-            g_orig_mip_limits[2] = lim[2];
+        uint32_t v0 = lim[0], v1 = lim[1], v2 = lim[2];
+        if (v0 > 0 || v1 > 0 || v2 > 0) {
+            g_orig_mip_limits[0] = v0;
+            g_orig_mip_limits[1] = v1;
+            g_orig_mip_limits[2] = v2;
             g_mip_limits_captured = true;
-            log_msg("Streaming Job Booster attached (native mip job limits: %u / %u / %u)",
-                    lim[0], lim[1], lim[2]);
+            log_msg("STREAM: Native mip job limits at +0x9C3E1C0 = [%u, %u, %u]", v0, v1, v2);
         }
         return;
     }
@@ -300,8 +357,10 @@ void update_streaming_job_limits(uintptr_t base) {
                        g_streaming_boost.load(std::memory_order_relaxed) &&
                        (starved == 0);
     for (int i = 0; i < 3; ++i) {
-        uint32_t target = boost ? std::min<uint32_t>(g_orig_mip_limits[i] * 2, 128) : g_orig_mip_limits[i];
-        if (lim[i] != target) lim[i] = target;
+        if (g_orig_mip_limits[i] > 0 && g_orig_mip_limits[i] <= 1024) {
+            uint32_t target = boost ? std::min<uint32_t>(g_orig_mip_limits[i] * 2, 1024) : g_orig_mip_limits[i];
+            if (lim[i] != target) lim[i] = target;
+        }
     }
 }
 
@@ -365,27 +424,26 @@ void* alloc_near_trampoline(uintptr_t near_addr, void* dst) {
     return nullptr;
 }
 
-void install_pool_expander(uintptr_t base) {
+bool patch_rel32_call(uintptr_t site, const uint8_t expected[5], void* dst, const char* label) {
     uint8_t sig[5] = {};
-    if (!safe_read(base + RVA_POOL_INIT_CALL, sig, 5) || std::memcmp(sig, SIG_POOL_INIT_CALL, 5) != 0) {
-        log_msg("WARN: pool init call signature mismatch at +0x%llX", (unsigned long long)RVA_POOL_INIT_CALL);
-        return;
+    if (!safe_read(site, sig, 5) || std::memcmp(sig, expected, 5) != 0) {
+        log_msg("WARN: %s signature mismatch at 0x%llX", label, (unsigned long long)site);
+        return false;
     }
-    g_orig_pool_init = reinterpret_cast<PoolInitFn>(base + RVA_POOL_INIT_TARGET);
-    void* tramp = alloc_near_trampoline(base + RVA_POOL_INIT_CALL, reinterpret_cast<void*>(&hook_pool_init_0x9660));
-    if (!tramp) return;
-    int64_t rel = reinterpret_cast<intptr_t>(tramp) - static_cast<intptr_t>(base + RVA_POOL_INIT_CALL + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) return;
+    void* tramp = alloc_near_trampoline(site, dst);
+    if (!tramp) return false;
+    int64_t rel = reinterpret_cast<intptr_t>(tramp) - static_cast<intptr_t>(site + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) return false;
     int32_t rel32 = static_cast<int32_t>(rel);
     uint8_t patch[5] = { 0xE8 };
     std::memcpy(patch + 1, &rel32, 4);
     DWORD old_prot = 0;
-    if (VirtualProtect(reinterpret_cast<LPVOID>(base + RVA_POOL_INIT_CALL), 5, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        std::memcpy(reinterpret_cast<void*>(base + RVA_POOL_INIT_CALL), patch, 5);
-        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(base + RVA_POOL_INIT_CALL), 5);
-        VirtualProtect(reinterpret_cast<LPVOID>(base + RVA_POOL_INIT_CALL), 5, old_prot, &old_prot);
-        log_msg("SUCCESS: Installed root-cause pool capacity expander at +0x%llX", (unsigned long long)RVA_POOL_INIT_CALL);
-    }
+    if (!VirtualProtect(reinterpret_cast<LPVOID>(site), 5, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
+    std::memcpy(reinterpret_cast<void*>(site), patch, 5);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(site), 5);
+    VirtualProtect(reinterpret_cast<LPVOID>(site), 5, old_prot, &old_prot);
+    log_msg("SUCCESS: Installed %s at 0x%llX", label, (unsigned long long)site);
+    return true;
 }
 
 void verify_crash_guards(uintptr_t base) {
@@ -422,12 +480,14 @@ void dump_profile_window(uint64_t frames_in_window) {
         rows[n++] = {id, c, ms_pf, max_ms};
     }
     std::sort(rows, rows + n, [](const Row& a, const Row& b) { return a.ms_pf > b.ms_pf; });
-    log_msg("=== PROFILE WINDOW: frames=%llu guards=[%llu/%llu/%llu] ===",
+    log_msg("=== PROFILE: frames=%llu workers_boosted=%u lock_yields=%llu guards=[%llu/%llu/%llu] ===",
             (unsigned long long)frames_in_window,
+            g_boosted_workers.load(),
+            (unsigned long long)g_lock_yields.load(),
             (unsigned long long)g_recovered_pool.load(),
             (unsigned long long)g_recovered_null20.load(),
             (unsigned long long)g_recovered_null38.load());
-    for (size_t i = 0; i < std::min<size_t>(n, 15); ++i) {
+    for (size_t i = 0; i < std::min<size_t>(n, 12); ++i) {
         log_msg("  phase %3u (%-18s): %6.3f ms/f | max %6.2f ms | calls=%5llu",
                 rows[i].id, phase_name(rows[i].id), rows[i].ms_pf, rows[i].max_ms, (unsigned long long)rows[i].calls);
     }
@@ -439,8 +499,11 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v0.5.0 initialized (guards=%d stream_boost=%d phase_boost=%d)",
-            g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0, g_critical_boost.load() ? 1 : 0);
+    log_msg("VOptimize v0.6.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+            g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
+            g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
+
+    enable_high_res_timer_and_priority();
 
     uintptr_t game_base = 0;
     for (int attempt = 0; attempt < 6000 && g_running.load(); ++attempt) {
@@ -453,18 +516,31 @@ DWORD WINAPI worker_thread(LPVOID) {
     g_game_base.store(game_base, std::memory_order_release);
     log_msg("Found game_scarlett_master.exe at 0x%llX", (unsigned long long)game_base);
     verify_crash_guards(game_base);
-    install_pool_expander(game_base);
+
+    g_orig_pool_init = reinterpret_cast<PoolInitFn>(game_base + RVA_POOL_INIT_TARGET);
+    patch_rel32_call(game_base + RVA_POOL_INIT_CALL, SIG_POOL_INIT_CALL,
+                     reinterpret_cast<void*>(&hook_pool_init_0x9660), "root-cause pool expander");
+
+    g_orig_lock_wait = reinterpret_cast<LockWaitFn>(game_base + RVA_LOCK_WAIT_TARGET);
+    patch_rel32_call(game_base + RVA_LOCK_WAIT_CALL, SIG_LOCK_WAIT_CALL,
+                     reinterpret_cast<void*>(&hook_lock_wait_backoff), "recursive lock spin-backoff");
+
     if (install_abs_jmp14(game_base + RVA_RENDER_PHASE_INVOKE, reinterpret_cast<void*>(&hook_render_phase_invoke))) {
-        log_msg("SUCCESS: Hooked frame_render_phase_invoke");
+        log_msg("SUCCESS: Hooked frame_render_phase_invoke (zero-syscall worker boost)");
     }
 
     uint64_t last_frames = 0;
     uint64_t last_guard_total = 0;
+    bool logged_workers = false;
     int tick = 0;
     while (g_running.load()) {
         Sleep(1000);
         tick++;
         update_streaming_job_limits(game_base);
+        if (!logged_workers && g_frame_num.load(std::memory_order_relaxed) >= 150) {
+            logged_workers = true;
+            log_msg("SCHED: %u render-recording worker threads promoted to ABOVE_NORMAL", g_boosted_workers.load());
+        }
         if (tick % 2 == 0) load_ini();
         uint64_t gt = g_recovered_pool.load() + g_recovered_null20.load() + g_recovered_null38.load();
         if (gt > last_guard_total) {

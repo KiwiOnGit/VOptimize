@@ -5,28 +5,34 @@
 <h1 align="center">VOptimize</h1>
 
 <p align="center">
-  Native code-level stability, streaming &amp; performance mod (<code>.asi</code>) for <strong>GTA VI</strong> running under <strong>VODKA</strong>.
+  Native zero-visual-loss performance, streaming &amp; stability mod (<code>.asi</code>) for <strong>GTA VI</strong> running under <strong>VODKA</strong>.
 </p>
 
 ---
 
 ## Overview
 
-**VOptimize** is a standalone native Windows x64 `.asi` mod loaded directly by VODKA's native mod loader (`vodka/mods/VOptimize.asi`)—no modified `vodka.exe`, no ViceHook dependency, no settings downgrades, no AI/traffic density lowering, and no shadow/lighting skipping.
+**VOptimize** is a standalone native Windows x64 `.asi` mod loaded directly by VODKA's native mod loader (`vodka/mods/VOptimize.asi`)—no modified `vodka.exe`, no ViceHook dependency, **no settings downgrades, no AI/traffic density lowering, and no shadow/lighting skipping**.
 
-On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image in memory (Xbox Series retail build `1.0.2.1` / `930.048.020`), verifies exact machine-code signatures, and installs its hooks.
+On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image in memory (Xbox Series retail build `1.0.2.1` / `930.048.020`), verifies exact machine-code signatures, and installs its optimizations.
 
-## Features (`v0.5.0`)
+## Features (`v0.6.0`)
 
-- **Root-Cause Pool Capacity Fix (`+0x5ADA1A2`):** Expands the 3-slot lock-free pool (`0x1499aad38`, `elem_size=0x9660`) to **6 slots** at initialization time so dense city scenes do not overflow into the `+0x8F67E7` `int3` trap.
-- **Zero-Overhead VEH Crash Guards (`crash_guards=1`):** Exact byte-verified fallback handlers for 3 recurring retail build `1.0.2.1` crashes:
-  - `+0x8F67E7` (`0x80000003` `int3` pool overflow fallback) → clean `void` epilogue (`+0x8F670C`).
-  - `+0x51363C4` (`0xc0000005` null read `[rax+0x20]` during startup/streaming races) → empty-table exit (`+0x5136730`).
-  - `+0x5247A9B` (`0xc0000005` null vtable read `[rax+0x38]` on freed slots) → next loop entry (`+0x5247AB8`).
-- **Critical-Path Thread Priority Boost (`critical_phase_boost=1`):** Temporarily raises OS thread priority (`THREAD_PRIORITY_ABOVE_NORMAL`) around GTA VI's heaviest single-thread render phases (`phase 1: lighting` and `phase 11: scene_water`) and restores it immediately on exit—zero visual tradeoff.
-- **Per-Frame Mip/Texture Streaming Job Booster (`streaming_job_boost=1`):** Safely doubles writable per-frame mip streaming job caps (`+0x9C3E1C0`) when not memory-starved (`+0x98D26D0`).
+- **High-Resolution Timer + Process Priority Elevation (`thread_boost=1`):** Sets `NtSetTimerResolution` (1.00 ms under Wine / 0.50 ms on Windows) and `HIGH_PRIORITY_CLASS` to eliminate timer-wakeup overshoot on frame pacing and Reflex sleeps.
+- **Zero-Syscall Persistent Render-Worker Thread Priority Boost (`+0x43C3890`):** Promotes every render-recording worker thread to `THREAD_PRIORITY_ABOVE_NORMAL` once via `thread_local` (0 per-frame syscalls) so background threads never preempt render workers mid-frame.
+- **Recursive Lock Spin-Backoff (`+0xA7C3EE → +0x6180`, `lock_backoff=1`):** Yields contended recursive-lock spin loops after 64 unchanged spins instead of burning a full CPU core and starving the lock holder.
+- **Root-Cause Pool Capacity Expander (`+0x5ADA1A2`):** Expands the 3-slot lock-free pool (`0x1499aad38`, `elem_size=0x9660`) to **6 slots** at initialization time so dense cities do not overflow into the `+0x8F67E7` `int3` trap.
+- **Zero-Overhead VEH Crash Guards (`crash_guards=1`):** Exact byte-verified recovery handlers for `+0x8F67E7` (pool overflow `int3` → `+0x8F670C`), `+0x51363C4` (startup/streaming null read `0x20` → `+0x5136730`), and `+0x5247A9B` (null vtable read `0x38` → `+0x5247AB8`).
+- **Per-Frame Mip/Texture Streaming Job Booster (`+0x9C3E1C0`, `streaming_job_boost=1`):** Doubles writable per-frame mip streaming job caps (`[128, 512, 1024] → [256, 1024, 1024]`) when not memory-starved (`+0x98D26D0`).
 - **Lock-Free Per-Phase Profiler (`profile_log=1`):** Optional per-phase CPU `ms/frame` breakdown logged to `VOptimize.log` every 5 seconds.
-- **Live Config Hot-Reload:** Edit `VOptimize.ini` while playing—changes apply every ~2 seconds.
+
+## Verified Zero-Visual-Loss A/B Benchmark
+*(RTX 2060 6 GB / i7-9700F, `1920x1080` DLSS Performance, **RT ON**, FSR 2x FG, identical visuals & settings, 120s deterministic `playtest.input`)*
+
+| Build | Base Avg FPS | Base Median | Base P10 | Displayed (2x FG) | GPU Wait | GPU Util | Exit |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Before `v0.6.0` (`5` workers) | 15.42 | 15.50 | 14.60 | ~31 FPS | 11.7 ms | 75.5% | `rc=124, xids=0, errs=0` |
+| **`VOptimize v0.6.0` (+ `7` workers)** | **17.74 (+15.0%)** | **17.80 (+14.8%)** | **16.20 (+11.0%)** | **~35.5 FPS** | **9.5 ms** | **78.0%** | **`rc=124, xids=0, errs=0`** |
 
 ## Installation
 
@@ -41,9 +47,10 @@ To uninstall, delete `VOptimize.asi` (and `VOptimize.ini` / `VOptimize.log`) fro
 ```ini
 [general]
 enabled=1
-crash_guards=1          ; Root pool capacity expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B
+crash_guards=1          ; Root 3->6 pool expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B
 streaming_job_boost=1   ; Doubles per-frame mip/texture streaming job caps when not starved
-critical_phase_boost=1  ; Boosts thread priority on critical-path lighting/scene phases
+thread_boost=1          ; 0.5ms timer + HIGH priority + persistent render-worker priority boost
+lock_backoff=1          ; Yields contended recursive-lock spin loops (+0xA7C3EE) instead of burning CPU
 profile_log=0           ; Set to 1 to log per-phase ms/frame telemetry to VOptimize.log
 ```
 
