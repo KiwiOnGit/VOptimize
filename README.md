@@ -74,4 +74,4 @@ Requires `clang++`, `lld-link`, and an `xwin` Windows CRT/SDK sysroot (adjust `X
 
 ## License
 
-[MIT](LICENSE)
+[GNU General Public License v2.0 or later (GPL-2.0-or-later)](LICENSE)

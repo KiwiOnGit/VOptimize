@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 KiwiOnGit
+//
 // VOptimize.asi v0.3 — Native Performance & Render-Phase Optimization Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi
 //
