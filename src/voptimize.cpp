@@ -302,6 +302,15 @@ void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
         g_frame_num.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // Tiered critical-path boost: Downtown Vice City's phase 1 (lighting, ~32ms) and phase 11
+    // (scene_water, ~20ms) gate the entire frame; elevate them to HIGHEST above other workers.
+    const bool is_critical = (id == 1 || id == 11) && g_thread_boost.load(std::memory_order_relaxed);
+    HANDLE cur_th = nullptr;
+    if (is_critical) {
+        cur_th = GetCurrentThread();
+        SetThreadPriority(cur_th, THREAD_PRIORITY_HIGHEST);
+    }
+
     const bool do_prof = g_profile_log.load(std::memory_order_relaxed) && (id < MAX_PHASES);
     LARGE_INTEGER t0{};
     if (do_prof) QueryPerformanceCounter(&t0);
@@ -316,6 +325,10 @@ void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
         g_stats[id].qpc_ticks.fetch_add(dt, std::memory_order_relaxed);
         uint64_t cur_max = g_stats[id].max_ticks.load(std::memory_order_relaxed);
         while (dt > cur_max && !g_stats[id].max_ticks.compare_exchange_weak(cur_max, dt, std::memory_order_relaxed)) {}
+    }
+
+    if (is_critical && cur_th) {
+        SetThreadPriority(cur_th, THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
 
@@ -500,7 +513,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v0.7.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v0.7.1 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
