@@ -166,16 +166,17 @@ void write_default_ini_if_missing() {
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Performance, Streaming, RT Control & Stability Mod (v0.7.0)\n"
-        "; Changes hot-reload automatically every ~2 seconds (disable_rt / subrender_workers apply on launch).\n"
+        "; VOptimize.ini — GTA VI Low-Latency, Performance, Streaming & Stability Mod (v0.8.0)\n"
+        "; Changes hot-reload automatically every ~2 seconds (disable_rt / subrender_workers / low_latency apply on launch).\n"
         "\n"
         "[general]\n"
         "enabled=1\n"
         "disable_rt=1            ; 1 = forces LARP_RT=off (even via VODKA Launcher!), 0 = keep RT on\n"
         "subrender_workers=7     ; Parallel render-recording threads (5=stock, 6-8=multi-core PC)\n"
+        "low_latency=1           ; Cuts present queue to 2, disables Reflex CPU-sleep stalls & heapfeed wait stalls\n"
         "crash_guards=1          ; Root 3->6 pool expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B\n"
         "streaming_job_boost=1   ; Doubles per-frame mip/texture streaming job caps when not starved\n"
-        "thread_boost=1          ; 0.5ms timer + HIGH priority + persistent render-worker priority boost\n"
+        "thread_boost=1          ; 0.5ms timer + HIGH priority + tiered worker boost + disable power throttling\n"
         "lock_backoff=1          ; Yields contended recursive-lock spin loops (+0xA7C3EE) instead of burning CPU\n"
         "profile_log=0           ; Set to 1 to log per-phase ms/frame telemetry to VOptimize.log\n"
     );
@@ -193,8 +194,17 @@ void load_ini() {
 
 void enable_high_res_timer_and_priority() {
     if (!g_thread_boost.load(std::memory_order_relaxed)) return;
-    if (SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
+    HANDLE proc = GetCurrentProcess();
+    if (SetPriorityClass(proc, HIGH_PRIORITY_CLASS)) {
         log_msg("SCHED: Process priority class elevated to HIGH_PRIORITY_CLASS");
+    }
+    // Disable Windows EcoQoS / execution-speed power throttling for the entire game process
+    PROCESS_POWER_THROTTLING_STATE pts{};
+    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    pts.StateMask = 0;
+    if (SetProcessInformation(proc, ProcessPowerThrottling, &pts, sizeof(pts))) {
+        log_msg("SCHED: Disabled OS execution-speed power throttling (EcoQoS off)");
     }
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     if (ntdll) {
@@ -513,7 +523,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v0.7.1 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v0.8.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -604,6 +614,13 @@ void apply_early_env_overrides() {
 
     if (GetPrivateProfileIntA("general", "streaming_job_boost", 1, g_ini_path) != 0) {
         SetEnvironmentVariableA("LARP_ADAPTIVE_MIP_LIMITS", "1");
+    }
+
+    if (GetPrivateProfileIntA("general", "low_latency", 1, g_ini_path) != 0) {
+        SetEnvironmentVariableA("LARP_PRESENT_MAX_INFLIGHT", "2");
+        SetEnvironmentVariableA("LARP_REFLEX_CPU_SLEEP", "never");
+        SetEnvironmentVariableA("LARP_OPT_FEED_UNLOCKED", "0");
+        log_msg("LATENCY: low_latency=1 -> PRESENT_MAX_INFLIGHT=2, REFLEX_CPU_SLEEP=never, OPT_FEED_UNLOCKED=0");
     }
 }
 
