@@ -166,12 +166,13 @@ void write_default_ini_if_missing() {
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Zero-Visual-Loss Performance, Streaming & Stability Mod (v0.6.0)\n"
-        "; Zero settings downgrades, zero density lowering, zero shadow/lighting skipping.\n"
-        "; Changes hot-reload automatically every ~2 seconds.\n"
+        "; VOptimize.ini — GTA VI Performance, Streaming, RT Control & Stability Mod (v0.7.0)\n"
+        "; Changes hot-reload automatically every ~2 seconds (disable_rt / subrender_workers apply on launch).\n"
         "\n"
         "[general]\n"
         "enabled=1\n"
+        "disable_rt=1            ; 1 = forces LARP_RT=off (even via VODKA Launcher!), 0 = keep RT on\n"
+        "subrender_workers=7     ; Parallel render-recording threads (5=stock, 6-8=multi-core PC)\n"
         "crash_guards=1          ; Root 3->6 pool expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B\n"
         "streaming_job_boost=1   ; Doubles per-frame mip/texture streaming job caps when not starved\n"
         "thread_boost=1          ; 0.5ms timer + HIGH priority + persistent render-worker priority boost\n"
@@ -499,7 +500,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v0.6.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v0.7.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -570,6 +571,29 @@ void init_paths(HMODULE mod) {
     if (f) std::fclose(f);
 }
 
+void apply_early_env_overrides() {
+    // Runs synchronously inside DllMain (called by VODKA mods::load_mods() BEFORE run::run() reads env vars!)
+    if (GetPrivateProfileIntA("general", "enabled", 1, g_ini_path) == 0) return;
+
+    const int dis_rt = GetPrivateProfileIntA("general", "disable_rt", 1, g_ini_path);
+    if (dis_rt != 0) {
+        SetEnvironmentVariableA("LARP_RT", "off");
+        log_msg("RT: disable_rt=1 -> set LARP_RT=off before VODKA GPU init (works even from VODKA Launcher)");
+    }
+
+    const int workers = GetPrivateProfileIntA("general", "subrender_workers", 7, g_ini_path);
+    if (workers >= 6 && workers <= 8) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%d", workers);
+        SetEnvironmentVariableA("LARP_SUBRENDER_WORKERS", buf);
+        log_msg("SCHED: subrender_workers=%d -> set LARP_SUBRENDER_WORKERS=%s", workers, buf);
+    }
+
+    if (GetPrivateProfileIntA("general", "streaming_job_boost", 1, g_ini_path) != 0) {
+        SetEnvironmentVariableA("LARP_ADAPTIVE_MIP_LIMITS", "1");
+    }
+}
+
 } // namespace
 
 BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
@@ -578,6 +602,8 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(mod);
         InitializeCriticalSection(&g_log_cs);
         init_paths(mod);
+        write_default_ini_if_missing();
+        apply_early_env_overrides();
         HANDLE th = CreateThread(nullptr, 0, worker_thread, nullptr, 0, nullptr);
         if (th) CloseHandle(th);
     } else if (reason == DLL_PROCESS_DETACH) {

@@ -16,8 +16,10 @@
 
 On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image in memory (Xbox Series retail build `1.0.2.1` / `930.048.020`), verifies exact machine-code signatures, and installs its optimizations.
 
-## Features (`v0.6.0`)
+## Features (`v0.7.0`)
 
+- **Built-In RT Disable Toggle (`disable_rt=1`):** Sets `LARP_RT=off` synchronously inside `DllMain` *before* VODKA initializes the GPU—so turning off ray tracing works directly from `VOptimize.ini` even when launching through the normal VODKA Launcher (which otherwise forces RT on). Set `disable_rt=0` in `VOptimize.ini` anytime to re-enable RT.
+- **Automatic Multi-Core Recording Workers (`subrender_workers=7`):** Automatically sets `LARP_SUBRENDER_WORKERS=7` (and `LARP_ADAPTIVE_MIP_LIMITS=1`) before VODKA starts, unlocking 7 parallel recording workers on multi-core PCs instead of Xbox's 5.
 - **High-Resolution Timer + Process Priority Elevation (`thread_boost=1`):** Sets `NtSetTimerResolution` (1.00 ms under Wine / 0.50 ms on Windows) and `HIGH_PRIORITY_CLASS` to eliminate timer-wakeup overshoot on frame pacing and Reflex sleeps.
 - **Zero-Syscall Persistent Render-Worker Thread Priority Boost (`+0x43C3890`):** Promotes every render-recording worker thread to `THREAD_PRIORITY_ABOVE_NORMAL` once via `thread_local` (0 per-frame syscalls) so background threads never preempt render workers mid-frame.
 - **Recursive Lock Spin-Backoff (`+0xA7C3EE → +0x6180`, `lock_backoff=1`):** Yields contended recursive-lock spin loops after 64 unchanged spins instead of burning a full CPU core and starving the lock holder.
@@ -26,13 +28,14 @@ On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image 
 - **Per-Frame Mip/Texture Streaming Job Booster (`+0x9C3E1C0`, `streaming_job_boost=1`):** Doubles writable per-frame mip streaming job caps (`[128, 512, 1024] → [256, 1024, 1024]`) when not memory-starved (`+0x98D26D0`).
 - **Lock-Free Per-Phase Profiler (`profile_log=1`):** Optional per-phase CPU `ms/frame` breakdown logged to `VOptimize.log` every 5 seconds.
 
-## Verified Zero-Visual-Loss A/B Benchmark
-*(RTX 2060 6 GB / i7-9700F, `1920x1080` DLSS Performance, **RT ON**, FSR 2x FG, identical visuals & settings, 120s deterministic `playtest.input`)*
+## Verified A/B Benchmarks
+*(RTX 2060 6 GB / i7-9700F, `1920x1080` DLSS Performance, FSR 2x FG, 120s deterministic `playtest.input`)*
 
-| Build | Base Avg FPS | Base Median | Base P10 | Displayed (2x FG) | GPU Wait | GPU Util | Exit |
+| Build / Mode | Base Avg FPS | Base Median | Base P10 | Displayed (2x FG) | GPU Wait | Peak VRAM | Exit |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Before `v0.6.0` (`5` workers) | 15.42 | 15.50 | 14.60 | ~31 FPS | 11.7 ms | 75.5% | `rc=124, xids=0, errs=0` |
-| **`VOptimize v0.6.0` (+ `7` workers)** | **17.74 (+15.0%)** | **17.80 (+14.8%)** | **16.20 (+11.0%)** | **~35.5 FPS** | **9.5 ms** | **78.0%** | **`rc=124, xids=0, errs=0`** |
+| Before `v0.6.0` (RT ON, `5` workers) | 15.42 | 15.50 | 14.60 | ~31 FPS | 11.7 ms | 5,917 MiB | `rc=124, xids=0, errs=0` |
+| `VOptimize v0.6.0` (RT ON, `7` workers) | 17.74 (+15.0%) | 17.80 | 16.20 | ~35.5 FPS | 9.5 ms | 5,917 MiB | `rc=124, xids=0, errs=0` |
+| **`VOptimize v0.7.0` (`disable_rt=1`)** | **21.40 (+38.8%)** | **20.85** | **20.40** | **~42.8 FPS** | **0.2 ms** | **5,704 MiB** | **`rc=124, xids=0, errs=0`** |
 
 ## Installation
 
@@ -47,6 +50,8 @@ To uninstall, delete `VOptimize.asi` (and `VOptimize.ini` / `VOptimize.log`) fro
 ```ini
 [general]
 enabled=1
+disable_rt=1            ; 1 = forces LARP_RT=off (even via VODKA Launcher!), 0 = keep RT on
+subrender_workers=7     ; Parallel render-recording threads (5=stock, 6-8=multi-core PC)
 crash_guards=1          ; Root 3->6 pool expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B
 streaming_job_boost=1   ; Doubles per-frame mip/texture streaming job caps when not starved
 thread_boost=1          ; 0.5ms timer + HIGH priority + persistent render-worker priority boost
