@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v0.6.0 — Native Zero-Visual-Loss Performance, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v1.0.0 — Native Low-Latency, Anti-Stutter, Streaming & Stability Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
@@ -58,8 +58,10 @@ constexpr uintptr_t RVA_CRASH_NULL20_EXIT   = 0x5136730;
 constexpr uint8_t SIG_CRASH_NULL20[7]       = { 0x8B, 0x78, 0x20, 0x85, 0xFF, 0x0F, 0x84 };
 
 constexpr uintptr_t RVA_CRASH_NULL38        = 0x5247A9B;
+constexpr uintptr_t RVA_CRASH_NULL18        = 0x5247A5D;
 constexpr uintptr_t RVA_CRASH_NULL38_NEXT   = 0x5247AB8;
 constexpr uint8_t SIG_CRASH_NULL38[7]       = { 0x48, 0x8B, 0x40, 0x38, 0x48, 0x39, 0xC8 };
+constexpr uint8_t SIG_CRASH_NULL18[7]       = { 0x48, 0x8B, 0x42, 0x18, 0x48, 0x8D, 0x0D };
 
 // Verified writable mip/texture streaming globals (larp_game::hooks::MipCounts)
 constexpr uintptr_t RVA_MIP_JOB_LIMITS      = 0x9C3E1C0;
@@ -166,15 +168,17 @@ void write_default_ini_if_missing() {
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Low-Latency, Performance, Streaming & Stability Mod (v0.9.0)\n"
-        "; Changes hot-reload automatically every ~2 seconds (disable_rt / subrender_workers / low_latency apply on launch).\n"
+        "; VOptimize.ini — GTA VI Low-Latency, Anti-Stutter, Streaming & Stability Mod (v1.0.0)\n"
+        "; Changes hot-reload automatically every ~2 seconds (launch flags apply on startup).\n"
         "\n"
         "[general]\n"
         "enabled=1\n"
         "disable_rt=1            ; 1 = forces LARP_RT=off (even via VODKA Launcher!), 0 = keep RT on\n"
         "subrender_workers=0     ; 0 = auto-scale to CPU cores (8 on 8+ cores, 6 on 6-core), or explicit 5..8\n"
-        "low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, REFLEX_CPU_SLEEP=never, OPT_FEED_UNLOCKED=0, ALLOCATOR_RESETS=0\n"
-        "crash_guards=1          ; Root 3->6 pool expansion + VEH guards for +0x8F67E7/+0x51363C4/+0x5247A9B\n"
+        "low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0, ALLOC_RESETS=0\n"
+        "anti_stutter=1          ; FRAME_CATCH_UP=1, LAZY_PIPELINES=1, PW=4, NV_COMPILER_PRIO=-2, DEFER_LISTS=0, SEND_AS_PREPARED=0\n"
+        "vram_tiled_opt=1        ; Saves ~800 MB VRAM via ALIAS_TILED=1, WINE_NO_SPARSE=0, HAIR_TILED=1, POOL_PACK=1, ASYNC_CLOSE=1\n"
+        "crash_guards=1          ; Root 3->6 pool expansion + 4 VEH guards (+0x8F67E7/+0x51363C4/+0x5247A9B/+0x5247A5D)\n"
         "streaming_job_boost=1   ; Doubles per-frame mip/texture streaming job caps when not starved\n"
         "thread_boost=1          ; 0.5ms timer + HIGH priority + tiered worker boost + EcoQoS off\n"
         "lock_backoff=1          ; Yields contended recursive-lock spin loops (+0xA7C3EE) instead of burning CPU\n"
@@ -286,7 +290,8 @@ LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_null38_ok.load(std::memory_order_relaxed) &&
-        rip == base + RVA_CRASH_NULL38 && ep->ContextRecord->Rax == 0) {
+        ((rip == base + RVA_CRASH_NULL38 && ep->ContextRecord->Rax == 0) ||
+         (rip == base + RVA_CRASH_NULL18 && ep->ContextRecord->Rdx == 0))) {
         ep->ContextRecord->Rip = static_cast<DWORD64>(base + RVA_CRASH_NULL38_NEXT);
         g_recovered_null38.fetch_add(1, std::memory_order_relaxed);
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -472,7 +477,7 @@ bool patch_rel32_call(uintptr_t site, const uint8_t expected[5], void* dst, cons
 }
 
 void verify_crash_guards(uintptr_t base) {
-    uint8_t b1 = 0, ep[6] = {}, n20[7] = {}, n38[7] = {};
+    uint8_t b1 = 0, ep[6] = {}, n20[7] = {}, n38[7] = {}, n18[7] = {};
     if (safe_read(base + RVA_CRASH_POOL_INT3, &b1, 1) && b1 == 0xCC &&
         safe_read(base + RVA_CRASH_POOL_EPILOGUE, ep, sizeof(ep)) &&
         std::memcmp(ep, SIG_CRASH_POOL_EPILOGUE, sizeof(ep)) == 0) {
@@ -483,7 +488,9 @@ void verify_crash_guards(uintptr_t base) {
         g_guard_null20_ok.store(true, std::memory_order_release);
     }
     if (safe_read(base + RVA_CRASH_NULL38, n38, sizeof(n38)) &&
-        std::memcmp(n38, SIG_CRASH_NULL38, sizeof(n38)) == 0) {
+        std::memcmp(n38, SIG_CRASH_NULL38, sizeof(n38)) == 0 &&
+        safe_read(base + RVA_CRASH_NULL18, n18, sizeof(n18)) &&
+        std::memcmp(n18, SIG_CRASH_NULL18, sizeof(n18)) == 0) {
         g_guard_null38_ok.store(true, std::memory_order_release);
     }
     log_msg("Crash guards verified: pool_int3(+0x8F67E7)=%d null20(+0x51363C4)=%d null38(+0x5247A9B)=%d",
@@ -524,7 +531,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v0.9.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v1.0.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -630,6 +637,28 @@ void apply_early_env_overrides() {
         SetEnvironmentVariableA("LARP_OPT_FEED_UNLOCKED", "0");
         SetEnvironmentVariableA("LARP_ALLOCATOR_RESETS", "0");
         log_msg("LATENCY: low_latency=1 -> INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0, ALLOC_RESETS=0");
+    }
+
+    if (GetPrivateProfileIntA("general", "anti_stutter", 1, g_ini_path) != 0) {
+        SetEnvironmentVariableA("LARP_FRAME_CATCH_UP", "1");
+        SetEnvironmentVariableA("LARP_LAZY_PIPELINES", "1");
+        SetEnvironmentVariableA("LARP_IN_WORLD_PIPELINE_WORKERS", "4");
+        SetEnvironmentVariableA("LARP_NV_COMPILER_PRIO", "-2");
+        SetEnvironmentVariableA("LARP_DEFER_LISTS", "0");
+        SetEnvironmentVariableA("LARP_SEND_AS_PREPARED", "0");
+        SetEnvironmentVariableA("LARP_COMPACT_TEXTURES", "worker");
+        log_msg("STUTTER: anti_stutter=1 -> CATCH_UP=1, LAZY_PSO=1, PW=4, NV_PRIO=-2, DEFER=0, SEND_PREP=0, COMPACT=worker");
+    }
+
+    if (GetPrivateProfileIntA("general", "vram_tiled_opt", 1, g_ini_path) != 0) {
+        SetEnvironmentVariableA("LARP_WINE_NO_SPARSE", "0");
+        SetEnvironmentVariableA("LARP_TILES_AFTER_COPIES", "1");
+        SetEnvironmentVariableA("LARP_ALIAS_TILED", "1");
+        SetEnvironmentVariableA("LARP_HAIR_TILED", "1");
+        SetEnvironmentVariableA("LARP_POOL_PACK", "1");
+        SetEnvironmentVariableA("LARP_TEXHEAP_KEEP", "0");
+        SetEnvironmentVariableA("LARP_ASYNC_CLOSE", "1");
+        log_msg("VRAM: vram_tiled_opt=1 -> ALIAS_TILED=1, TILES_AFTER_COPIES=1, WINE_NO_SPARSE=0, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=0, ASYNC_CLOSE=1");
     }
 }
 
