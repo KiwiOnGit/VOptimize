@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v1.3.2 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v1.4.2 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
@@ -211,8 +211,13 @@ void load_ini() {
 void enable_high_res_timer_and_priority() {
     if (!g_thread_boost.load(std::memory_order_relaxed)) return;
     HANDLE proc = GetCurrentProcess();
-    if (SetPriorityClass(proc, HIGH_PRIORITY_CLASS)) {
-        log_msg("SCHED: Process priority class elevated to HIGH_PRIORITY_CLASS");
+    const uint32_t cores = g_logical_cores.load(std::memory_order_relaxed);
+    if (cores >= 12) {
+        if (SetPriorityClass(proc, HIGH_PRIORITY_CLASS)) {
+            log_msg("SCHED: Process priority class elevated to HIGH_PRIORITY_CLASS (cores=%u)", cores);
+        }
+    } else {
+        log_msg("SCHED: Keeping NORMAL_PRIORITY_CLASS on %u-core CPU (prevents audio/PipeWire starvation)", cores);
     }
     SetProcessPriorityBoost(proc, FALSE);
     // Disable Windows EcoQoS / execution-speed power throttling for the entire game process
@@ -320,12 +325,22 @@ LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
 void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
     if (!phase || !phase->fn) return;
 
-    // Zero-syscall persistent priority boost for every render-recording worker thread
+    // Zero-syscall persistent worker scheduling for every render-recording worker thread:
+    // Wait until in-world (frame >= 120) so boot/save-load task-scheduler threads run untouched.
+    // On <=10-thread CPUs, pin render workers to cores 0..(N-2) (NORMAL priority) to reserve
+    // 1 dedicated core (highest core) for audio (title mixer, APU/DSP/XMA workers, PipeWire).
+    // On >=12-thread CPUs, promote render workers to ABOVE_NORMAL.
     thread_local bool tl_promoted = false;
-    if (!tl_promoted && g_thread_boost.load(std::memory_order_relaxed)) {
+    if (!tl_promoted && g_thread_boost.load(std::memory_order_relaxed) &&
+        g_frame_num.load(std::memory_order_relaxed) >= 120) {
         tl_promoted = true;
         HANDLE th = GetCurrentThread();
-        if (GetThreadPriority(th) < THREAD_PRIORITY_ABOVE_NORMAL) {
+        const uint32_t cores = g_logical_cores.load(std::memory_order_relaxed);
+        if (cores <= 10 && cores >= 4) {
+            DWORD_PTR render_mask = (static_cast<DWORD_PTR>(1) << (cores - 1)) - 1;
+            SetThreadAffinityMask(th, render_mask);
+            SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
+        } else if (GetThreadPriority(th) < THREAD_PRIORITY_ABOVE_NORMAL) {
             SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
         }
         g_boosted_workers.fetch_add(1, std::memory_order_relaxed);
@@ -557,7 +572,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v1.3.2 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v1.4.2 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -597,7 +612,13 @@ DWORD WINAPI worker_thread(LPVOID) {
         update_streaming_job_limits(game_base);
         if (!logged_workers && g_frame_num.load(std::memory_order_relaxed) >= 150) {
             logged_workers = true;
-            log_msg("SCHED: %u render-recording worker threads promoted to ABOVE_NORMAL", g_boosted_workers.load());
+            const uint32_t cores = g_logical_cores.load(std::memory_order_relaxed);
+            if (cores <= 10 && cores >= 4) {
+                log_msg("SCHED: %u render-recording workers pinned to cores 0..%u (BELOW_NORMAL, in-world), reserving core %u for audio",
+                        g_boosted_workers.load(), cores - 2, cores - 1);
+            } else {
+                log_msg("SCHED: %u render-recording worker threads promoted to ABOVE_NORMAL", g_boosted_workers.load());
+            }
         }
         if (tick % 2 == 0) load_ini();
         uint64_t gt = g_recovered_pool.load() + g_recovered_null20.load() + g_recovered_null38.load();
@@ -655,8 +676,8 @@ void apply_early_env_overrides() {
 
     int workers = GetPrivateProfileIntA("general", "subrender_workers", 0, g_ini_path);
     if (workers == 0) {
-        // Leave 1 core free on 8-thread CPUs (7w = tightest frame-to-frame jitter without 8w starvation)
-        workers = (cores >= 12) ? 8 : (cores >= 8 ? 7 : 5);
+        // Reserve 1 core for audio + 1 for main/GPU on 8-thread CPUs (6w on cores 0..6, Core 7 free for audio)
+        workers = (cores >= 12) ? 8 : (cores >= 8 ? 6 : 5);
     }
     if (workers >= 5 && workers <= 8) {
         char buf[16];
