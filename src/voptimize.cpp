@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v1.2.0 — Native Low-Latency, Anti-Stutter, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v1.3.0 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
@@ -169,13 +169,14 @@ void write_default_ini_if_missing() {
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Low-Latency, Anti-Stutter, Streaming & Stability Mod (v1.1.0)\n"
+        "; VOptimize.ini — GTA VI Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod (v1.3.0)\n"
         "; Changes hot-reload automatically every ~2 seconds (launch flags apply on startup).\n"
         "\n"
         "[general]\n"
         "enabled=1\n"
         "disable_rt=0            ; 0 = keep RT on (fixes blinding indoor bloom/exposure), 1 = force LARP_RT=off (+FPS, indoor light leaks)\n"
         "rt_opt=1                ; Enables LARP_RT_SCOPED_BARRIERS=1 + RT transient/slab pooling for faster RT=on\n"
+        "audio_opt=1             ; Fixes choppy audio: LARP_AUDIO_MMCSS=1 (Pro Audio), 160ms buffer, 100ms XMA hold\n"
         "subrender_workers=0     ; 0 = auto-scale to CPU cores (8 on 8+ cores, 6 on 6-core), or explicit 5..8\n"
         "low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0, ALLOC_RESETS=0\n"
         "anti_stutter=1          ; FRAME_CATCH_UP=1, LAZY_PIPELINES=1, PW=4, NV_COMPILER_PRIO=-2, DEFER_LISTS=0, SEND_AS_PREPARED=0\n"
@@ -538,7 +539,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v1.2.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v1.3.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -617,13 +618,16 @@ void apply_early_env_overrides() {
     if (dis_rt != 0) {
         SetEnvironmentVariableA("LARP_RT", "off");
         log_msg("RT: disable_rt=1 -> set LARP_RT=off before VODKA GPU init (note: may cause indoor bloom/light leaks)");
-    } else if (GetPrivateProfileIntA("general", "rt_opt", 1, g_ini_path) != 0) {
-        SetEnvironmentVariableA("LARP_RT_SCOPED_BARRIERS", "1");
-        SetEnvironmentVariableA("LARP_RT_TRANSIENT_POOL", "1");
-        SetEnvironmentVariableA("LARP_RT_COMPACT_SEGREGATE", "1");
-        SetEnvironmentVariableA("LARP_RT_PREBUILD_MEMO", "1");
-        SetEnvironmentVariableA("LARP_RT_SLAB_HEAPS", "1");
-        log_msg("RT: rt_opt=1 -> SCOPED_BARRIERS=1, TRANSIENT_POOL=1, COMPACT_SEGREGATE=1, PREBUILD_MEMO=1, SLAB_HEAPS=1");
+    } else {
+        SetEnvironmentVariableA("LARP_RT", nullptr); // Clear any stale LARP_RT=off so hardware RT runs cleanly
+        if (GetPrivateProfileIntA("general", "rt_opt", 1, g_ini_path) != 0) {
+            SetEnvironmentVariableA("LARP_RT_SCOPED_BARRIERS", "1");
+            SetEnvironmentVariableA("LARP_RT_TRANSIENT_POOL", "1");
+            SetEnvironmentVariableA("LARP_RT_COMPACT_SEGREGATE", "1");
+            SetEnvironmentVariableA("LARP_RT_PREBUILD_MEMO", "1");
+            SetEnvironmentVariableA("LARP_RT_SLAB_HEAPS", "1");
+            log_msg("RT: disable_rt=0, rt_opt=1 -> hardware RT ON + SCOPED_BARRIERS=1, TRANSIENT_POOL=1, COMPACT_SEGREGATE=1, PREBUILD_MEMO=1, SLAB_HEAPS=1");
+        }
     }
 
     SYSTEM_INFO si{};
@@ -666,6 +670,15 @@ void apply_early_env_overrides() {
         SetEnvironmentVariableA("LARP_SEND_AS_PREPARED", "0");
         SetEnvironmentVariableA("LARP_COMPACT_TEXTURES", "worker");
         log_msg("STUTTER: anti_stutter=1 -> LAZY_PSO=1, PW=%s, NV_PRIO=-2, DEFER=0, SEND_PREP=0, COMPACT=worker", pw);
+    }
+
+    if (GetPrivateProfileIntA("general", "audio_opt", 1, g_ini_path) != 0) {
+        SetEnvironmentVariableA("LARP_AUDIO_MMCSS", "1");
+        SetEnvironmentVariableA("LARP_AUDIO_PRIORITY", "1");
+        SetEnvironmentVariableA("LARP_AUDIO_ASYNC", "1");
+        SetEnvironmentVariableA("LARP_AUDIO_BUFFER_MS", "160");
+        SetEnvironmentVariableA("LARP_XMA_HOLD_MS", "100");
+        log_msg("AUDIO: audio_opt=1 -> MMCSS=1 (Pro Audio), PRIORITY=1, ASYNC=1, BUFFER_MS=160, XMA_HOLD_MS=100");
     }
 
     if (GetPrivateProfileIntA("general", "vram_tiled_opt", 1, g_ini_path) != 0) {
