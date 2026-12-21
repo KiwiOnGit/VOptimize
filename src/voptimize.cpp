@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v1.3.0 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v1.3.2 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
@@ -557,7 +557,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v1.3.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v1.3.2 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -655,8 +655,8 @@ void apply_early_env_overrides() {
 
     int workers = GetPrivateProfileIntA("general", "subrender_workers", 0, g_ini_path);
     if (workers == 0) {
-        // Leave headroom for game update + GPU submit + dstorage + OS on 8-thread CPUs!
-        workers = (cores >= 12) ? 8 : (cores >= 8 ? 6 : 5);
+        // Leave 1 core free on 8-thread CPUs (7w = tightest frame-to-frame jitter without 8w starvation)
+        workers = (cores >= 12) ? 8 : (cores >= 8 ? 7 : 5);
     }
     if (workers >= 5 && workers <= 8) {
         char buf[16];
