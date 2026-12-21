@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v1.1.0 — Native Low-Latency, Anti-Stutter, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v1.2.0 — Native Low-Latency, Anti-Stutter, Streaming & Stability Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
@@ -108,6 +108,7 @@ std::atomic<bool> g_profile_log{false};
 
 std::atomic<uint64_t> g_frame_num{0};
 std::atomic<uint32_t> g_boosted_workers{0};
+std::atomic<uint32_t> g_logical_cores{8};
 std::atomic<bool> g_running{true};
 PhaseStats g_stats[MAX_PHASES];
 
@@ -321,9 +322,12 @@ void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
         g_frame_num.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // Tiered critical-path boost: Downtown Vice City's phase 1 (lighting, ~32ms) and phase 11
-    // (scene_water, ~20ms) gate the entire frame; elevate them to HIGHEST above other workers.
-    const bool is_critical = (id == 1 || id == 11) && g_thread_boost.load(std::memory_order_relaxed);
+    // Tiered critical-path boost: only elevate phase 1 (lighting) and phase 11 (scene_water)
+    // to HIGHEST on >=12-thread CPUs (respects VODKA MiniXS #501 cap on <=12T CPUs to avoid
+    // starving the main/update and GPU-submit threads).
+    const bool is_critical = (id == 1 || id == 11) &&
+                             g_thread_boost.load(std::memory_order_relaxed) &&
+                             (g_logical_cores.load(std::memory_order_relaxed) >= 12);
     HANDLE cur_th = nullptr;
     if (is_critical) {
         cur_th = GetCurrentThread();
@@ -534,7 +538,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v1.1.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v1.2.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -622,18 +626,22 @@ void apply_early_env_overrides() {
         log_msg("RT: rt_opt=1 -> SCOPED_BARRIERS=1, TRANSIENT_POOL=1, COMPACT_SEGREGATE=1, PREBUILD_MEMO=1, SLAB_HEAPS=1");
     }
 
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const DWORD cores = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 8;
+    g_logical_cores.store(cores, std::memory_order_relaxed);
+
     int workers = GetPrivateProfileIntA("general", "subrender_workers", 0, g_ini_path);
     if (workers == 0) {
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        DWORD cores = si.dwNumberOfProcessors;
-        workers = (cores >= 8) ? 8 : (cores >= 6 ? 6 : 5);
+        // Leave headroom for game update + GPU submit + dstorage + OS on 8-thread CPUs!
+        workers = (cores >= 12) ? 8 : (cores >= 8 ? 6 : 5);
     }
-    if (workers >= 6 && workers <= 8) {
+    if (workers >= 5 && workers <= 8) {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%d", workers);
         SetEnvironmentVariableA("LARP_SUBRENDER_WORKERS", buf);
-        log_msg("SCHED: subrender_workers=%d -> set LARP_SUBRENDER_WORKERS=%s", workers, buf);
+        log_msg("SCHED: cores=%lu -> subrender_workers=%d (LARP_SUBRENDER_WORKERS=%s)",
+                static_cast<unsigned long>(cores), workers, buf);
     }
 
     if (GetPrivateProfileIntA("general", "streaming_job_boost", 1, g_ini_path) != 0) {
@@ -650,14 +658,14 @@ void apply_early_env_overrides() {
     }
 
     if (GetPrivateProfileIntA("general", "anti_stutter", 1, g_ini_path) != 0) {
-        SetEnvironmentVariableA("LARP_FRAME_CATCH_UP", "1");
+        const char* pw = (cores >= 12) ? "4" : "2";
         SetEnvironmentVariableA("LARP_LAZY_PIPELINES", "1");
-        SetEnvironmentVariableA("LARP_IN_WORLD_PIPELINE_WORKERS", "4");
+        SetEnvironmentVariableA("LARP_IN_WORLD_PIPELINE_WORKERS", pw);
         SetEnvironmentVariableA("LARP_NV_COMPILER_PRIO", "-2");
         SetEnvironmentVariableA("LARP_DEFER_LISTS", "0");
         SetEnvironmentVariableA("LARP_SEND_AS_PREPARED", "0");
         SetEnvironmentVariableA("LARP_COMPACT_TEXTURES", "worker");
-        log_msg("STUTTER: anti_stutter=1 -> CATCH_UP=1, LAZY_PSO=1, PW=4, NV_PRIO=-2, DEFER=0, SEND_PREP=0, COMPACT=worker");
+        log_msg("STUTTER: anti_stutter=1 -> LAZY_PSO=1, PW=%s, NV_PRIO=-2, DEFER=0, SEND_PREP=0, COMPACT=worker", pw);
     }
 
     if (GetPrivateProfileIntA("general", "vram_tiled_opt", 1, g_ini_path) != 0) {
