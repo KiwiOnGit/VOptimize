@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v1.3.2 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v1.4.0 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
@@ -211,8 +211,10 @@ void load_ini() {
 void enable_high_res_timer_and_priority() {
     if (!g_thread_boost.load(std::memory_order_relaxed)) return;
     HANDLE proc = GetCurrentProcess();
-    if (SetPriorityClass(proc, HIGH_PRIORITY_CLASS)) {
-        log_msg("SCHED: Process priority class elevated to HIGH_PRIORITY_CLASS");
+    // Use ABOVE_NORMAL_PRIORITY_CLASS (not HIGH) so render threads never outrank Linux
+    // PipeWire/pipewire-pulse (-11 nice) or starve GTA VI's own audio mixer threads.
+    if (SetPriorityClass(proc, ABOVE_NORMAL_PRIORITY_CLASS)) {
+        log_msg("SCHED: Process priority class set to ABOVE_NORMAL_PRIORITY_CLASS (audio-safe)");
     }
     SetProcessPriorityBoost(proc, FALSE);
     // Disable Windows EcoQoS / execution-speed power throttling for the entire game process
@@ -320,15 +322,19 @@ LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
 void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
     if (!phase || !phase->fn) return;
 
-    // Zero-syscall persistent priority boost for every render-recording worker thread
+    // Zero-syscall persistent priority boost for render-recording worker threads ONLY on
+    // >=12-thread CPUs (on <=8T CPUs, boosting 7-8 render workers above NORMAL starves
+    // GTA VI's APU/DSP/XMA audio threads and PipeWire, causing severe audio cutouts).
     thread_local bool tl_promoted = false;
     if (!tl_promoted && g_thread_boost.load(std::memory_order_relaxed)) {
         tl_promoted = true;
-        HANDLE th = GetCurrentThread();
-        if (GetThreadPriority(th) < THREAD_PRIORITY_ABOVE_NORMAL) {
-            SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
+        if (g_logical_cores.load(std::memory_order_relaxed) >= 12) {
+            HANDLE th = GetCurrentThread();
+            if (GetThreadPriority(th) < THREAD_PRIORITY_ABOVE_NORMAL) {
+                SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
+            }
+            g_boosted_workers.fetch_add(1, std::memory_order_relaxed);
         }
-        g_boosted_workers.fetch_add(1, std::memory_order_relaxed);
     }
 
     const uint32_t id = phase->id;
@@ -557,7 +563,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v1.3.2 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v1.4.0 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -694,9 +700,8 @@ void apply_early_env_overrides() {
         SetEnvironmentVariableA("LARP_AUDIO_MMCSS", "1");
         SetEnvironmentVariableA("LARP_AUDIO_PRIORITY", "1");
         SetEnvironmentVariableA("LARP_AUDIO_ASYNC", "1");
-        SetEnvironmentVariableA("LARP_AUDIO_BUFFER_MS", "160");
-        SetEnvironmentVariableA("LARP_XMA_HOLD_MS", "100");
-        log_msg("AUDIO: audio_opt=1 -> MMCSS=1 (Pro Audio), PRIORITY=1, ASYNC=1, BUFFER_MS=160, XMA_HOLD_MS=100");
+        SetEnvironmentVariableA("LARP_AUDIO_BUFFER_MS", "120");
+        log_msg("AUDIO: audio_opt=1 -> MMCSS=1 (Pro Audio), PRIORITY=1, ASYNC=1, BUFFER_MS=120");
     }
 
     if (GetPrivateProfileIntA("general", "vram_tiled_opt", 1, g_ini_path) != 0) {
