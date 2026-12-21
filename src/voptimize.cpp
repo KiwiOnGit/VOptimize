@@ -63,6 +63,11 @@ constexpr uintptr_t RVA_CRASH_NULL38_NEXT   = 0x5247AB8;
 constexpr uint8_t SIG_CRASH_NULL38[7]       = { 0x48, 0x8B, 0x40, 0x38, 0x48, 0x39, 0xC8 };
 constexpr uint8_t SIG_CRASH_NULL18[7]       = { 0x48, 0x8B, 0x42, 0x18, 0x48, 0x8D, 0x0D };
 
+// Audio ring-buffer assert (+0x4DCBC9D: int3; jmp +0x4DCBC8A safe return)
+constexpr uintptr_t RVA_CRASH_AUDIO_INT3    = 0x4DCBC9D;
+constexpr uintptr_t RVA_CRASH_AUDIO_RESUME  = 0x4DCBC9E;
+constexpr uint8_t SIG_CRASH_AUDIO_INT3[3]   = { 0xCC, 0xEB, 0xEA };
+
 // Verified writable mip/texture streaming globals (larp_game::hooks::MipCounts)
 constexpr uintptr_t RVA_MIP_JOB_LIMITS      = 0x9C3E1C0;
 constexpr uintptr_t RVA_MEM_STREAM_STARVED  = 0x98D26D0;
@@ -94,9 +99,11 @@ std::atomic<uintptr_t> g_game_base{0};
 std::atomic<bool> g_guard_pool_ok{false};
 std::atomic<bool> g_guard_null20_ok{false};
 std::atomic<bool> g_guard_null38_ok{false};
+std::atomic<bool> g_guard_audio_ok{false};
 std::atomic<uint64_t> g_recovered_pool{0};
 std::atomic<uint64_t> g_recovered_null20{0};
 std::atomic<uint64_t> g_recovered_null38{0};
+std::atomic<uint64_t> g_recovered_audio{0};
 std::atomic<uint64_t> g_lock_yields{0};
 
 std::atomic<bool> g_enabled{true};
@@ -285,6 +292,12 @@ LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
         rip == base + RVA_CRASH_POOL_INT3) {
         ep->ContextRecord->Rip = static_cast<DWORD64>(base + RVA_CRASH_POOL_EPILOGUE);
         g_recovered_pool.fetch_add(1, std::memory_order_relaxed);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_BREAKPOINT && g_guard_audio_ok.load(std::memory_order_relaxed) &&
+        rip == base + RVA_CRASH_AUDIO_INT3) {
+        ep->ContextRecord->Rip = static_cast<DWORD64>(base + RVA_CRASH_AUDIO_RESUME);
+        g_recovered_audio.fetch_add(1, std::memory_order_relaxed);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_null20_ok.load(std::memory_order_relaxed) &&
@@ -485,7 +498,7 @@ bool patch_rel32_call(uintptr_t site, const uint8_t expected[5], void* dst, cons
 }
 
 void verify_crash_guards(uintptr_t base) {
-    uint8_t b1 = 0, ep[6] = {}, n20[7] = {}, n38[7] = {}, n18[7] = {};
+    uint8_t b1 = 0, ep[6] = {}, n20[7] = {}, n38[7] = {}, n18[7] = {}, aud[3] = {};
     if (safe_read(base + RVA_CRASH_POOL_INT3, &b1, 1) && b1 == 0xCC &&
         safe_read(base + RVA_CRASH_POOL_EPILOGUE, ep, sizeof(ep)) &&
         std::memcmp(ep, SIG_CRASH_POOL_EPILOGUE, sizeof(ep)) == 0) {
@@ -501,8 +514,13 @@ void verify_crash_guards(uintptr_t base) {
         std::memcmp(n18, SIG_CRASH_NULL18, sizeof(n18)) == 0) {
         g_guard_null38_ok.store(true, std::memory_order_release);
     }
-    log_msg("Crash guards verified: pool_int3(+0x8F67E7)=%d null20(+0x51363C4)=%d null38(+0x5247A9B)=%d",
-            g_guard_pool_ok.load() ? 1 : 0, g_guard_null20_ok.load() ? 1 : 0, g_guard_null38_ok.load() ? 1 : 0);
+    if (safe_read(base + RVA_CRASH_AUDIO_INT3, aud, sizeof(aud)) &&
+        std::memcmp(aud, SIG_CRASH_AUDIO_INT3, sizeof(aud)) == 0) {
+        g_guard_audio_ok.store(true, std::memory_order_release);
+    }
+    log_msg("Crash guards verified: pool_int3(+0x8F67E7)=%d null20(+0x51363C4)=%d null38/18(+0x5247A9B)=%d audio_int3(+0x4DCBC9D)=%d",
+            g_guard_pool_ok.load() ? 1 : 0, g_guard_null20_ok.load() ? 1 : 0,
+            g_guard_null38_ok.load() ? 1 : 0, g_guard_audio_ok.load() ? 1 : 0);
 }
 
 void dump_profile_window(uint64_t frames_in_window) {
