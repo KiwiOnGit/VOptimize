@@ -712,13 +712,16 @@ void apply_early_env_overrides() {
     }
 
     if (GetPrivateProfileIntA("general", "audio_opt", 1, g_ini_path) != 0) {
-        SetEnvironmentVariableA("LARP_AUDIO_MMCSS", "1");
+        // VODKA warns MMCSS Pro Audio can starve threads on <=10T CPUs; keep opt-in to 12+T CPUs.
+        const char* mmcss = (cores >= 12) ? "1" : "0";
+        SetEnvironmentVariableA("LARP_AUDIO_MMCSS", mmcss);
         SetEnvironmentVariableA("LARP_AUDIO_PRIORITY", "1");
         SetEnvironmentVariableA("LARP_AUDIO_ASYNC", "1");
         SetEnvironmentVariableA("LARP_AUDIO_BUFFER_MS", "250");
         SetEnvironmentVariableA("LARP_XMA_HOLD_MS", "200");
         SetEnvironmentVariableA("LARP_XMA_REFILL", "1");
-        log_msg("AUDIO: audio_opt=1 -> MMCSS=1 (Pro Audio), PRIORITY=1, ASYNC=1, BUFFER_MS=250, XMA_HOLD_MS=200, XMA_REFILL=1");
+        log_msg("AUDIO: audio_opt=1 -> MMCSS=%s (cores=%lu), PRIORITY=1, ASYNC=1, BUFFER_MS=250, XMA_HOLD_MS=200, XMA_REFILL=1",
+                mmcss, static_cast<unsigned long>(cores));
     }
 
     if (GetPrivateProfileIntA("general", "vram_tiled_opt", 1, g_ini_path) != 0) {
