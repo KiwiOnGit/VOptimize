@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v1.4.2 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v1.4.5 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
@@ -572,7 +572,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v1.4.2 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v1.4.5 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -713,14 +713,16 @@ void apply_early_env_overrides() {
 
     if (GetPrivateProfileIntA("general", "audio_opt", 1, g_ini_path) != 0) {
         // VODKA warns MMCSS Pro Audio can starve threads on <=10T CPUs; keep opt-in to 12+T CPUs.
+        // Keep XMA lead buffer at stock 60ms and hold at 50ms: over-decoding (160-250ms) causes
+        // premature INPUT_INVALID dry errors on short/streaming ambient XMA contexts.
         const char* mmcss = (cores >= 12) ? "1" : "0";
         SetEnvironmentVariableA("LARP_AUDIO_MMCSS", mmcss);
         SetEnvironmentVariableA("LARP_AUDIO_PRIORITY", "1");
         SetEnvironmentVariableA("LARP_AUDIO_ASYNC", "1");
-        SetEnvironmentVariableA("LARP_AUDIO_BUFFER_MS", "250");
-        SetEnvironmentVariableA("LARP_XMA_HOLD_MS", "200");
+        SetEnvironmentVariableA("LARP_AUDIO_BUFFER_MS", "60");
+        SetEnvironmentVariableA("LARP_XMA_HOLD_MS", "50");
         SetEnvironmentVariableA("LARP_XMA_REFILL", "1");
-        log_msg("AUDIO: audio_opt=1 -> MMCSS=%s (cores=%lu), PRIORITY=1, ASYNC=1, BUFFER_MS=250, XMA_HOLD_MS=200, XMA_REFILL=1",
+        log_msg("AUDIO: audio_opt=1 -> MMCSS=%s (cores=%lu), PRIORITY=1, ASYNC=1, BUFFER_MS=60, XMA_HOLD_MS=50, XMA_REFILL=1",
                 mmcss, static_cast<unsigned long>(cores));
     }
 
