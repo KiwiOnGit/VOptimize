@@ -715,9 +715,10 @@ void apply_early_env_overrides() {
         SetEnvironmentVariableA("LARP_AUDIO_MMCSS", "1");
         SetEnvironmentVariableA("LARP_AUDIO_PRIORITY", "1");
         SetEnvironmentVariableA("LARP_AUDIO_ASYNC", "1");
-        SetEnvironmentVariableA("LARP_AUDIO_BUFFER_MS", "160");
-        SetEnvironmentVariableA("LARP_XMA_HOLD_MS", "100");
-        log_msg("AUDIO: audio_opt=1 -> MMCSS=1 (Pro Audio), PRIORITY=1, ASYNC=1, BUFFER_MS=160, XMA_HOLD_MS=100");
+        SetEnvironmentVariableA("LARP_AUDIO_BUFFER_MS", "250");
+        SetEnvironmentVariableA("LARP_XMA_HOLD_MS", "200");
+        SetEnvironmentVariableA("LARP_XMA_REFILL", "1");
+        log_msg("AUDIO: audio_opt=1 -> MMCSS=1 (Pro Audio), PRIORITY=1, ASYNC=1, BUFFER_MS=250, XMA_HOLD_MS=200, XMA_REFILL=1");
     }
 
     if (GetPrivateProfileIntA("general", "vram_tiled_opt", 1, g_ini_path) != 0) {
