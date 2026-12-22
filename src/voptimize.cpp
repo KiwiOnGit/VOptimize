@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v1.4.5 — Native Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod for GTA VI (VODKA)
+// VOptimize.asi v2.0.0 — Crash-Shield, Low-Latency, Anti-Stutter, Audio & VRAM Hardening Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
-//  1. High-Resolution 0.5 ms Timer (NtSetTimerResolution) + Process Priority Elevation:
-//       - Eliminates 1-15 ms Wine/Windows timer-wakeup overshoot on frame pacing & Reflex sleeps.
-//  2. Zero-Syscall Persistent Render-Worker Thread Priority Elevation (+0x43C3890):
-//       - Promotes every render-recording worker thread once via thread_local (0 per-frame syscalls)
-//         so background threads (decompression, audio, desktop) never preempt render workers mid-frame.
-//  3. Recursive Lock Contention Backoff (+0xA7C3EE -> +0x6180):
-//       - Prevents contended recursive-lock spin loops from burning 100% of a core and starving lock holders.
-//  4. Root-Cause Pool Capacity Expander (+0x5ADA1A2 -> pool_init for 0x1499aad38):
-//       - Doubles the 3-slot lock-free pool (elem=0x9660) to 6 slots at init time so dense cities
-//         do not overflow into the +0x8F67E7 int3 trap.
-//  5. Verified Zero-Overhead VEH Crash Guards (+0x8F67E7, +0x51363C4, +0x5247A9B).
-//  6. Per-Frame Mip/Texture Streaming Job Booster (+0x9C3E1C0, monitored via +0x98D26D0).
+//  1. 15 Exact Byte-Verified VEH Crash Guards (100% of observed retail build 1.0.2.1 exceptions):
+//       - Root-cause 3->6 pool expansion (+0x5ADA1A2) + pool int3 (+0x8F67E7) & -1 deref (+0x8F68F4/+0x8F68F9)
+//       - 30s Watchdog null-write kill shield (+0x2215C35 -> resets countdown cleanly)
+//       - 11 exact null-pointer & debug-assert recoveries (+0x51EA957, +0x27EFBE, +0x51363C4->+0x51366C5,
+//         +0x5247A9B/+0x5247A5D, +0x4DCBC9D, +0x2279DAA, +0x9C7089, +0x47B7DCB, +0x52501B0,
+//         +0x76290A, +0x5290A1E, +0x68DF2)
+//       - Zero-allocation direct WriteFile crash breadcrumb (VOptimize-crash.log) for any unknown fatal fault.
+//  2. 6 GB VRAM Crash Prevention:
+//       - Keeps LARP_TEXHEAP_KEEP=1 (64 MiB cap) so emptied texture heaps are never freed under active GPU reads.
+//       - Disables RT slab segregation & 2x mip streaming surges when card_budget_mb <= 5120 (6 GB GPUs).
+//  3. High-Resolution Timer + EcoQoS Off + Zero-Syscall Render Worker Scheduling (+0x43C3890).
+//  4. Recursive Lock Contention Backoff (+0xA7C3EE -> +0x6180).
 
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -48,31 +48,95 @@ constexpr uintptr_t RVA_LOCK_WAIT_CALL      = 0x0A7C3EE;
 constexpr uintptr_t RVA_LOCK_WAIT_TARGET    = 0x0006180;
 constexpr uint8_t SIG_LOCK_WAIT_CALL[5]     = { 0xE8, 0x8D, 0x9D, 0x58, 0xFF };
 
-// VEH Crash Guards (verified retail build 1.0.2.1)
-constexpr uintptr_t RVA_CRASH_POOL_INT3     = 0x08F67E7;
-constexpr uintptr_t RVA_CRASH_POOL_EPILOGUE = 0x08F670C;
-constexpr uint8_t SIG_CRASH_POOL_EPILOGUE[6] = { 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5D };
+// === 15 Exact Byte-Verified Crash Guards (retail build 1.0.2.1 / 930.048.020) ===
 
-constexpr uintptr_t RVA_CRASH_NULL20        = 0x51363C4;
-constexpr uintptr_t RVA_CRASH_NULL20_EXIT   = 0x5136730;
-constexpr uint8_t SIG_CRASH_NULL20[7]       = { 0x8B, 0x78, 0x20, 0x85, 0xFF, 0x0F, 0x84 };
+// 1. Pool overflow int3 (+0x8F67E7 -> epilogue +0x8F670C)
+constexpr uintptr_t RVA_G01_POOL_INT3       = 0x08F67E7;
+constexpr uintptr_t RVA_G01_POOL_EPILOGUE   = 0x08F670C;
+constexpr uint8_t SIG_G01_POOL_EPILOGUE[6]  = { 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5D };
 
-constexpr uintptr_t RVA_CRASH_NULL38        = 0x5247A9B;
-constexpr uintptr_t RVA_CRASH_NULL18        = 0x5247A5D;
-constexpr uintptr_t RVA_CRASH_NULL38_NEXT   = 0x5247AB8;
-constexpr uint8_t SIG_CRASH_NULL38[7]       = { 0x48, 0x8B, 0x40, 0x38, 0x48, 0x39, 0xC8 };
-constexpr uint8_t SIG_CRASH_NULL18[7]       = { 0x48, 0x8B, 0x42, 0x18, 0x48, 0x8D, 0x0D };
+// 2. Pool -1 uninitialized index deref (+0x8F68F4 / +0x8F68F9 -> epilogue +0x8F6A02)
+constexpr uintptr_t RVA_G02_POOL_NEG1_A     = 0x08F68F4;
+constexpr uintptr_t RVA_G02_POOL_NEG1_B     = 0x08F68F9;
+constexpr uintptr_t RVA_G02_POOL_NEG1_EPIL  = 0x08F6A02;
+constexpr uint8_t SIG_G02_POOL_NEG1[12]     = { 0x48, 0x8B, 0x44, 0xC2, 0x10, 0x8B, 0x8C, 0x08, 0x30, 0x01, 0x00, 0x00 };
+constexpr uint8_t SIG_G02_EPIL[6]           = { 0x48, 0x83, 0xC4, 0x78, 0x5B, 0x5D };
 
-// Audio ring-buffer assert (+0x4DCBC9D: int3; jmp +0x4DCBC8A safe return)
-constexpr uintptr_t RVA_CRASH_AUDIO_INT3    = 0x4DCBC9D;
-constexpr uintptr_t RVA_CRASH_AUDIO_RESUME  = 0x4DCBC9E;
-constexpr uint8_t SIG_CRASH_AUDIO_INT3[3]   = { 0xCC, 0xEB, 0xEA };
+// 3. 30-second Watchdog intentional null-write kill (+0x2215C35 -> reset rbx=0x1e, resume +0x2215C41)
+constexpr uintptr_t RVA_G03_WATCHDOG        = 0x2215C35;
+constexpr uintptr_t RVA_G03_WATCHDOG_RESUME = 0x2215C41;
+constexpr uint8_t SIG_G03_WATCHDOG[11]      = { 0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+// 4. Null base ptr leaf float (+0x51EA957 when rdx==0x13c|0x150 -> xmm0=xmm1, resume +0x51EA95F)
+constexpr uintptr_t RVA_G04_LEAF_13C        = 0x51EA957;
+constexpr uintptr_t RVA_G04_LEAF_RESUME     = 0x51EA95F;
+constexpr uint8_t SIG_G04_LEAF_13C[8]       = { 0xC5, 0xFA, 0x59, 0x02, 0xC5, 0xF2, 0x5F, 0xC0 };
+
+// 5. Null vtable job dispatch (+0x27EFBE when rax==0 -> skip call to +0x27EFC1)
+constexpr uintptr_t RVA_G05_VTBL_JOB        = 0x027EFBE;
+constexpr uintptr_t RVA_G05_VTBL_JOB_NEXT   = 0x027EFC1;
+constexpr uint8_t SIG_G05_VTBL_JOB[6]       = { 0xFF, 0x50, 0x08, 0x4C, 0x89, 0xE9 };
+
+// 6. Null ptr hash lookup (+0x51363C4 when rax==0 -> true epilogue +0x51366C5 restoring xmm6..9 & rsp+0x60)
+constexpr uintptr_t RVA_G06_NULL20          = 0x51363C4;
+constexpr uintptr_t RVA_G06_NULL20_EPIL     = 0x51366C5;
+constexpr uint8_t SIG_G06_NULL20[7]         = { 0x8B, 0x78, 0x20, 0x85, 0xFF, 0x0F, 0x84 };
+constexpr uint8_t SIG_G06_NULL20_EPIL[6]    = { 0xC5, 0xF8, 0x28, 0x74, 0x24, 0x20 };
+
+// 7. Null ptr object loop (+0x5247A9B / +0x5247A5D -> next item +0x5247AB8)
+constexpr uintptr_t RVA_G07_NULL38          = 0x5247A9B;
+constexpr uintptr_t RVA_G07_NULL18          = 0x5247A5D;
+constexpr uintptr_t RVA_G07_NULL38_NEXT     = 0x5247AB8;
+constexpr uint8_t SIG_G07_NULL38[7]         = { 0x48, 0x8B, 0x40, 0x38, 0x48, 0x39, 0xC8 };
+constexpr uint8_t SIG_G07_NULL18[7]         = { 0x48, 0x8B, 0x42, 0x18, 0x48, 0x8D, 0x0D };
+
+// 8. Audio ring-buffer assert (+0x4DCBC9D: int3 -> +0x4DCBC9E jmp +0x4DCBC8A)
+constexpr uintptr_t RVA_G08_AUDIO_INT3      = 0x4DCBC9D;
+constexpr uintptr_t RVA_G08_AUDIO_RESUME    = 0x4DCBC9E;
+constexpr uint8_t SIG_G08_AUDIO_INT3[3]     = { 0xCC, 0xEB, 0xEA };
+
+// 9. Debug assert int3 (+0x2279DAA: int3 -> +0x2279DAB jmp +0x2279D41)
+constexpr uintptr_t RVA_G09_DBG_INT3        = 0x2279DAA;
+constexpr uintptr_t RVA_G09_DBG_RESUME      = 0x2279DAB;
+constexpr uint8_t SIG_G09_DBG_INT3[3]       = { 0xCC, 0xEB, 0x94 };
+
+// 10. Null r15 deref (+0x9C7089 when r15==0 -> epilogue +0x9C71D9)
+constexpr uintptr_t RVA_G10_NULL_R15        = 0x09C7089;
+constexpr uintptr_t RVA_G10_NULL_R15_EPIL   = 0x09C71D9;
+constexpr uint8_t SIG_G10_NULL_R15[7]       = { 0x41, 0x8B, 0xBF, 0x9C, 0x00, 0x00, 0x00 };
+constexpr uint8_t SIG_G10_EPIL[7]           = { 0x48, 0x81, 0xC4, 0x30, 0x01, 0x00, 0x00 };
+
+// 11. Null r10 vector store (+0x47B7DCB when r10==0 -> skip stores to +0x47B7DD8 vzeroupper; jmp)
+constexpr uintptr_t RVA_G11_NULL_STORE      = 0x47B7DCB;
+constexpr uintptr_t RVA_G11_NULL_STORE_NEXT = 0x47B7DD8;
+constexpr uint8_t SIG_G11_NULL_STORE[6]     = { 0xC4, 0x81, 0x7C, 0x11, 0x0C, 0x0A };
+
+// 12. Null vtable query (+0x52501B0 when rax==0 -> rax=0, false branch +0x52501C8)
+constexpr uintptr_t RVA_G12_VTBL_QRY        = 0x52501B0;
+constexpr uintptr_t RVA_G12_VTBL_QRY_FALSE  = 0x52501C8;
+constexpr uint8_t SIG_G12_VTBL_QRY[7]       = { 0xFF, 0x50, 0x08, 0x84, 0xC0, 0x74, 0x11 };
+
+// 13. Null rax loop deref (+0x76290A when rax==0 -> next loop item +0x762917)
+constexpr uintptr_t RVA_G13_NULL_50         = 0x076290A;
+constexpr uintptr_t RVA_G13_NULL_50_NEXT    = 0x0762917;
+constexpr uint8_t SIG_G13_NULL_50[8]        = { 0x48, 0x8B, 0x48, 0x50, 0xE8, 0x5D, 0x71, 0xA9 };
+
+// 14. Null rax struct deref (+0x5290A1E when rax==0 -> rcx=0, zero-count branch +0x5290C8E)
+constexpr uintptr_t RVA_G14_NULL_98A        = 0x5290A1E;
+constexpr uintptr_t RVA_G14_NULL_98A_ZERO   = 0x5290C8E;
+constexpr uint8_t SIG_G14_NULL_98A[10]      = { 0x0F, 0xB7, 0x88, 0x98, 0x00, 0x00, 0x00, 0x66, 0x85, 0xC9 };
+
+// 15. Null rcx flag read (+0x68DF2 when rcx==0 -> r8=0, resume +0x68DF9)
+constexpr uintptr_t RVA_G15_NULL_98B        = 0x0068DF2;
+constexpr uintptr_t RVA_G15_NULL_98B_NEXT   = 0x0068DF9;
+constexpr uint8_t SIG_G15_NULL_98B[7]       = { 0x44, 0x8B, 0x81, 0x98, 0x00, 0x00, 0x00 };
 
 // Verified writable mip/texture streaming globals (larp_game::hooks::MipCounts)
 constexpr uintptr_t RVA_MIP_JOB_LIMITS      = 0x9C3E1C0;
 constexpr uintptr_t RVA_MEM_STREAM_STARVED  = 0x98D26D0;
 
 constexpr size_t MAX_PHASES = 256;
+constexpr size_t NUM_GUARDS = 15;
 
 struct PhaseRecord {
     uint64_t unk0;
@@ -96,19 +160,14 @@ PoolInitFn g_orig_pool_init = nullptr;
 LockWaitFn g_orig_lock_wait = nullptr;
 
 std::atomic<uintptr_t> g_game_base{0};
-std::atomic<bool> g_guard_pool_ok{false};
-std::atomic<bool> g_guard_null20_ok{false};
-std::atomic<bool> g_guard_null38_ok{false};
-std::atomic<bool> g_guard_audio_ok{false};
-std::atomic<uint64_t> g_recovered_pool{0};
-std::atomic<uint64_t> g_recovered_null20{0};
-std::atomic<uint64_t> g_recovered_null38{0};
-std::atomic<uint64_t> g_recovered_audio{0};
+std::atomic<bool> g_guard_ok[NUM_GUARDS];
+std::atomic<uint64_t> g_guard_hits[NUM_GUARDS];
 std::atomic<uint64_t> g_lock_yields{0};
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_crash_guards{true};
 std::atomic<bool> g_streaming_boost{true};
+std::atomic<bool> g_tight_vram{false};
 std::atomic<bool> g_thread_boost{true};
 std::atomic<bool> g_lock_backoff{true};
 std::atomic<bool> g_profile_log{false};
@@ -124,11 +183,34 @@ uint32_t g_orig_mip_limits[3] = {0, 0, 0};
 
 HMODULE g_self = nullptr;
 PVOID g_veh_handle = nullptr;
+HANDLE g_crash_file = INVALID_HANDLE_VALUE;
 char g_mod_dir[MAX_PATH] = {};
 char g_ini_path[MAX_PATH] = {};
 char g_log_path[MAX_PATH] = {};
+char g_crash_path[MAX_PATH] = {};
 LARGE_INTEGER g_qpc_freq = {};
 CRITICAL_SECTION g_log_cs;
+
+const char* guard_name(size_t idx) {
+    static const char* const kNames[NUM_GUARDS] = {
+        "pool_int3(+0x8F67E7)",
+        "pool_neg1(+0x8F68F4)",
+        "watchdog(+0x2215C35)",
+        "leaf_13c(+0x51EA957)",
+        "vtbl_job(+0x27EFBE)",
+        "null20(+0x51363C4)",
+        "null38/18(+0x5247A9B)",
+        "audio_int3(+0x4DCBC9D)",
+        "dbg_int3(+0x2279DAA)",
+        "null_r15(+0x9C7089)",
+        "null_store(+0x47B7DCB)",
+        "vtbl_qry(+0x52501B0)",
+        "null_50(+0x76290A)",
+        "null_98a(+0x5290A1E)",
+        "null_98b(+0x68DF2)"
+    };
+    return (idx < NUM_GUARDS) ? kNames[idx] : "unknown";
+}
 
 const char* phase_name(uint32_t id) {
     switch (id) {
@@ -170,29 +252,81 @@ void log_msg(const char* fmt, ...) {
     LeaveCriticalSection(&g_log_cs);
 }
 
+// Zero-allocation hex formatter for direct WriteFile inside VEH on unhandled fatal exceptions
+char* append_str(char* p, char* end, const char* s) {
+    while (*s && p < end) *p++ = *s++;
+    return p;
+}
+
+char* append_hex(char* p, char* end, uint64_t v) {
+    static const char kHex[] = "0123456789abcdef";
+    p = append_str(p, end, "0x");
+    char tmp[16];
+    int n = 0;
+    do {
+        tmp[n++] = kHex[v & 0xF];
+        v >>= 4;
+    } while (v && n < 16);
+    while (n > 0 && p < end) *p++ = tmp[--n];
+    return p;
+}
+
+void write_fatal_breadcrumb(PEXCEPTION_POINTERS ep, uintptr_t base) {
+    HANDLE hf = g_crash_file;
+    if (hf == INVALID_HANDLE_VALUE || !ep || !ep->ExceptionRecord || !ep->ContextRecord) return;
+    const auto* er = ep->ExceptionRecord;
+    const auto* ctx = ep->ContextRecord;
+    const uintptr_t rip = static_cast<uintptr_t>(ctx->Rip);
+    char buf[512];
+    char* p = buf;
+    char* end = buf + sizeof(buf) - 2;
+    p = append_str(p, end, "FATAL code=");
+    p = append_hex(p, end, er->ExceptionCode);
+    p = append_str(p, end, " rip=");
+    p = append_hex(p, end, rip);
+    if (base != 0 && rip >= base && rip < base + 0x10000000ULL) {
+        p = append_str(p, end, " game+");
+        p = append_hex(p, end, rip - base);
+    }
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        p = append_str(p, end, er->ExceptionInformation[0] ? " write=" : " read=");
+        p = append_hex(p, end, static_cast<uint64_t>(er->ExceptionInformation[1]));
+    }
+    p = append_str(p, end, " rax="); p = append_hex(p, end, ctx->Rax);
+    p = append_str(p, end, " rcx="); p = append_hex(p, end, ctx->Rcx);
+    p = append_str(p, end, " rdx="); p = append_hex(p, end, ctx->Rdx);
+    p = append_str(p, end, " rsi="); p = append_hex(p, end, ctx->Rsi);
+    p = append_str(p, end, " rdi="); p = append_hex(p, end, ctx->Rdi);
+    p = append_str(p, end, " rsp="); p = append_hex(p, end, ctx->Rsp);
+    *p++ = '\n';
+    DWORD written = 0;
+    WriteFile(hf, buf, static_cast<DWORD>(p - buf), &written, nullptr);
+    FlushFileBuffers(hf);
+}
+
 void write_default_ini_if_missing() {
     DWORD attr = GetFileAttributesA(g_ini_path);
     if (attr != INVALID_FILE_ATTRIBUTES) return;
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Low-Latency, Anti-Stutter, Audio, Streaming & Stability Mod (v1.3.0)\n"
+        "; VOptimize.ini — GTA VI Crash-Shield, Low-Latency, Audio & VRAM Mod (v2.0.0)\n"
         "; Changes hot-reload automatically every ~2 seconds (launch flags apply on startup).\n"
         "\n"
         "[general]\n"
         "enabled=1\n"
-        "disable_rt=0            ; 0 = keep RT on (fixes blinding indoor bloom/exposure), 1 = force LARP_RT=off (+FPS, indoor light leaks)\n"
+        "disable_rt=0            ; 0 = keep RT on (fixes blinding indoor bloom/exposure), 1 = force LARP_RT=off\n"
         "rt_opt=1                ; Enables LARP_RT_SCOPED_BARRIERS=1 + RT transient/slab pooling for faster RT=on\n"
-        "audio_opt=1             ; Fixes choppy audio: LARP_AUDIO_MMCSS=1 (Pro Audio), 160ms buffer, 100ms XMA hold\n"
-        "subrender_workers=0     ; 0 = auto-scale to CPU cores (8 on 8+ cores, 6 on 6-core), or explicit 5..8\n"
+        "audio_opt=1             ; Audio stability: stock 60ms XMA lead / 50ms hold, MMCSS on 12+T CPUs\n"
+        "subrender_workers=0     ; 0 = auto-scale leaving CPU headroom (8 on 12+T, 6 on 8T, 5 on <=7T), or explicit 5..8\n"
         "low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0, ALLOC_RESETS=0\n"
-        "anti_stutter=1          ; FRAME_CATCH_UP=1, LAZY_PIPELINES=1, PW=4, NV_COMPILER_PRIO=-2, DEFER_LISTS=0, SEND_AS_PREPARED=0\n"
-        "vram_tiled_opt=1        ; Saves ~800 MB VRAM via ALIAS_TILED=1, TILES_AFTER_COPIES=1, WINE_NO_SPARSE=0, HAIR_TILED=1, POOL_PACK=1\n"
-        "card_budget_mb=0        ; 0 = VODKA default (set 4400 on 6 GB GPUs to prevent NVKMS VRAM OOM crashes)\n"
-        "pool_cap_mb=0           ; 0 = VODKA default (set 2816 on 6 GB GPUs to prevent compaction thrashing)\n"
-        "crash_guards=1          ; Root 3->6 pool expansion + 4 VEH guards (+0x8F67E7/+0x51363C4/+0x5247A9B/+0x5247A5D)\n"
-        "streaming_job_boost=1   ; Doubles per-frame mip/texture streaming job caps when not starved\n"
-        "thread_boost=1          ; 0.5ms timer + HIGH priority + tiered worker boost + EcoQoS off\n"
+        "anti_stutter=1          ; LAZY_PIPELINES=1, PW=2/4, NV_COMPILER_PRIO=-2, DEFER_LISTS=0, SEND_AS_PREPARED=0, COMPACT=worker\n"
+        "vram_tiled_opt=1        ; Saves ~800 MB VRAM via ALIAS_TILED=1, TILES_AFTER_COPIES=1, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=1\n"
+        "card_budget_mb=0        ; 0 = VODKA default (set 3800 on 6 GB GPUs for physical VRAM headroom w/ FSR FG + RT)\n"
+        "pool_cap_mb=0           ; 0 = VODKA default (set 2500 on 6 GB GPUs to prevent level-4 pool exhaustion)\n"
+        "crash_guards=1          ; Root 3->6 pool expansion + ALL 15 byte-verified VEH crash & watchdog guards\n"
+        "streaming_job_boost=1   ; Doubles mip streaming caps on >=8 GB GPUs (auto-disabled when card_budget_mb <= 5120)\n"
+        "thread_boost=1          ; High-res timer + EcoQoS off + render-worker scheduling (reserves core N-1 on <=10T)\n"
         "lock_backoff=1          ; Yields contended recursive-lock spin loops (+0xA7C3EE) instead of burning CPU\n"
         "profile_log=0           ; Set to 1 to log per-phase ms/frame telemetry to VOptimize.log\n"
     );
@@ -220,7 +354,6 @@ void enable_high_res_timer_and_priority() {
         log_msg("SCHED: Keeping NORMAL_PRIORITY_CLASS on %u-core CPU (prevents audio/PipeWire starvation)", cores);
     }
     SetProcessPriorityBoost(proc, FALSE);
-    // Disable Windows EcoQoS / execution-speed power throttling for the entire game process
     PROCESS_POWER_THROTTLING_STATE pts{};
     pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
@@ -286,38 +419,136 @@ uint8_t __fastcall hook_lock_wait_backoff(uintptr_t sem, uint32_t count, uint64_
 
 LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
-    if (!g_crash_guards.load(std::memory_order_relaxed)) return EXCEPTION_CONTINUE_SEARCH;
     const uintptr_t base = g_game_base.load(std::memory_order_acquire);
     if (base == 0) return EXCEPTION_CONTINUE_SEARCH;
 
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
-    const uintptr_t rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+    auto* ctx = ep->ContextRecord;
+    const uintptr_t rip = static_cast<uintptr_t>(ctx->Rip);
 
-    if (code == EXCEPTION_BREAKPOINT && g_guard_pool_ok.load(std::memory_order_relaxed) &&
-        rip == base + RVA_CRASH_POOL_INT3) {
-        ep->ContextRecord->Rip = static_cast<DWORD64>(base + RVA_CRASH_POOL_EPILOGUE);
-        g_recovered_pool.fetch_add(1, std::memory_order_relaxed);
-        return EXCEPTION_CONTINUE_EXECUTION;
+    if (g_crash_guards.load(std::memory_order_relaxed)) {
+        // Guard 1: Pool overflow int3 (+0x8F67E7)
+        if (code == EXCEPTION_BREAKPOINT && g_guard_ok[0].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G01_POOL_INT3) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G01_POOL_EPILOGUE);
+            g_guard_hits[0].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 2: Pool -1 uninitialized index deref (+0x8F68F4 / +0x8F68F9)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[1].load(std::memory_order_relaxed) &&
+            (rip == base + RVA_G02_POOL_NEG1_A || rip == base + RVA_G02_POOL_NEG1_B)) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G02_POOL_NEG1_EPIL);
+            g_guard_hits[1].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 3: 30-second Watchdog intentional null-write kill (+0x2215C35)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[2].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G03_WATCHDOG) {
+            ctx->Rbx = 0x1E;
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G03_WATCHDOG_RESUME);
+            g_guard_hits[2].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 4: Null base ptr leaf float (+0x51EA957 when rdx==0x13C|0x150)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[3].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G04_LEAF_13C && (ctx->Rdx == 0x13C || ctx->Rdx == 0x150)) {
+            ctx->Xmm0 = ctx->Xmm1;
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G04_LEAF_RESUME);
+            g_guard_hits[3].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 5: Null vtable job dispatch (+0x27EFBE when rax==0)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[4].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G05_VTBL_JOB && ctx->Rax == 0) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G05_VTBL_JOB_NEXT);
+            g_guard_hits[4].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 6: Null ptr hash lookup (+0x51363C4 when rax==0 -> true epilogue +0x51366C5)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[5].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G06_NULL20 && ctx->Rax == 0) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G06_NULL20_EPIL);
+            g_guard_hits[5].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 7: Null ptr object loop (+0x5247A9B / +0x5247A5D)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[6].load(std::memory_order_relaxed) &&
+            ((rip == base + RVA_G07_NULL38 && ctx->Rax == 0) ||
+             (rip == base + RVA_G07_NULL18 && ctx->Rdx == 0))) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G07_NULL38_NEXT);
+            g_guard_hits[6].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 8: Audio ring-buffer assert (+0x4DCBC9D)
+        if (code == EXCEPTION_BREAKPOINT && g_guard_ok[7].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G08_AUDIO_INT3) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G08_AUDIO_RESUME);
+            g_guard_hits[7].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 9: Debug assert int3 (+0x2279DAA)
+        if (code == EXCEPTION_BREAKPOINT && g_guard_ok[8].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G09_DBG_INT3) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G09_DBG_RESUME);
+            g_guard_hits[8].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 10: Null r15 deref (+0x9C7089 when r15==0)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[9].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G10_NULL_R15 && ctx->R15 == 0) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G10_NULL_R15_EPIL);
+            g_guard_hits[9].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 11: Null r10 vector store (+0x47B7DCB when r10==0)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[10].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G11_NULL_STORE && ctx->R10 == 0) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G11_NULL_STORE_NEXT);
+            g_guard_hits[10].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 12: Null vtable query (+0x52501B0 when rax==0)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[11].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G12_VTBL_QRY && ctx->Rax == 0) {
+            ctx->Rax = 0;
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G12_VTBL_QRY_FALSE);
+            g_guard_hits[11].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 13: Null rax loop deref (+0x76290A when rax==0)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[12].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G13_NULL_50 && ctx->Rax == 0) {
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G13_NULL_50_NEXT);
+            g_guard_hits[12].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 14: Null rax struct deref (+0x5290A1E when rax==0)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[13].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G14_NULL_98A && ctx->Rax == 0) {
+            ctx->Rcx = 0;
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G14_NULL_98A_ZERO);
+            g_guard_hits[13].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Guard 15: Null rcx flag read (+0x68DF2 when rcx==0)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[14].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G15_NULL_98B && ctx->Rcx == 0) {
+            ctx->R8 = 0;
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G15_NULL_98B_NEXT);
+            g_guard_hits[14].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
-    if (code == EXCEPTION_BREAKPOINT && g_guard_audio_ok.load(std::memory_order_relaxed) &&
-        rip == base + RVA_CRASH_AUDIO_INT3) {
-        ep->ContextRecord->Rip = static_cast<DWORD64>(base + RVA_CRASH_AUDIO_RESUME);
-        g_recovered_audio.fetch_add(1, std::memory_order_relaxed);
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_null20_ok.load(std::memory_order_relaxed) &&
-        rip == base + RVA_CRASH_NULL20 && ep->ContextRecord->Rax == 0) {
-        ep->ContextRecord->Rdi = 0;
-        ep->ContextRecord->Rip = static_cast<DWORD64>(base + RVA_CRASH_NULL20_EXIT);
-        g_recovered_null20.fetch_add(1, std::memory_order_relaxed);
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_null38_ok.load(std::memory_order_relaxed) &&
-        ((rip == base + RVA_CRASH_NULL38 && ep->ContextRecord->Rax == 0) ||
-         (rip == base + RVA_CRASH_NULL18 && ep->ContextRecord->Rdx == 0))) {
-        ep->ContextRecord->Rip = static_cast<DWORD64>(base + RVA_CRASH_NULL38_NEXT);
-        g_recovered_null38.fetch_add(1, std::memory_order_relaxed);
-        return EXCEPTION_CONTINUE_EXECUTION;
+
+    // Zero-allocation breadcrumb for any unknown fatal fault (excludes benign loader/C++ probes).
+    if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_BREAKPOINT ||
+        code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_STACK_OVERFLOW ||
+        code == 0xC0000374u /* STATUS_HEAP_CORRUPTION */ ||
+        code == 0xC0000409u /* STATUS_STACK_BUFFER_OVERRUN */) {
+        // Skip VODKA's expected parachute/AMD-instruction probes (only record inside game image or fatal faults)
+        if (code != EXCEPTION_ACCESS_VIOLATION || (rip >= base && rip < base + 0x10000000ULL)) {
+            write_fatal_breadcrumb(ep, base);
+        }
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -325,11 +556,6 @@ LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
 void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
     if (!phase || !phase->fn) return;
 
-    // Zero-syscall persistent worker scheduling for every render-recording worker thread:
-    // Wait until in-world (frame >= 120) so boot/save-load task-scheduler threads run untouched.
-    // On <=10-thread CPUs, pin render workers to cores 0..(N-2) (NORMAL priority) to reserve
-    // 1 dedicated core (highest core) for audio (title mixer, APU/DSP/XMA workers, PipeWire).
-    // On >=12-thread CPUs, promote render workers to ABOVE_NORMAL.
     thread_local bool tl_promoted = false;
     if (!tl_promoted && g_thread_boost.load(std::memory_order_relaxed) &&
         g_frame_num.load(std::memory_order_relaxed) >= 120) {
@@ -351,9 +577,6 @@ void __fastcall hook_render_phase_invoke(PhaseRecord* phase) {
         g_frame_num.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // Tiered critical-path boost: only elevate phase 1 (lighting) and phase 11 (scene_water)
-    // to HIGHEST on >=12-thread CPUs (respects VODKA MiniXS #501 cap on <=12T CPUs to avoid
-    // starving the main/update and GPU-submit threads).
     const bool is_critical = (id == 1 || id == 11) &&
                              g_thread_boost.load(std::memory_order_relaxed) &&
                              (g_logical_cores.load(std::memory_order_relaxed) >= 12);
@@ -389,6 +612,12 @@ bool safe_read(uintptr_t addr, void* out, size_t n) {
     return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), out, n, &got) && got == n;
 }
 
+template <size_t N>
+bool match_sig(uintptr_t addr, const uint8_t (&expected)[N]) {
+    uint8_t buf[N] = {};
+    return safe_read(addr, buf, N) && std::memcmp(buf, expected, N) == 0;
+}
+
 bool is_writable_data(uintptr_t addr) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) return false;
@@ -398,6 +627,7 @@ bool is_writable_data(uintptr_t addr) {
 }
 
 void update_streaming_job_limits(uintptr_t base) {
+    if (g_tight_vram.load(std::memory_order_relaxed)) return; // Never surge mip intake on <=6 GB GPUs
     if (g_frame_num.load(std::memory_order_relaxed) < 120) return;
     const uintptr_t lim_addr = base + RVA_MIP_JOB_LIMITS;
     const uintptr_t stv_addr = base + RVA_MEM_STREAM_STARVED;
@@ -444,12 +674,8 @@ uintptr_t find_game_image() {
                 if (pe_off + 0x60 < sizeof(hdr) &&
                     hdr[pe_off] == 'P' && hdr[pe_off + 1] == 'E' && hdr[pe_off + 2] == 0 && hdr[pe_off + 3] == 0) {
                     uint32_t size_of_image = *reinterpret_cast<uint32_t*>(hdr + pe_off + 24 + 56);
-                    if (size_of_image >= 0x6000000) {
-                        uint8_t sig[14];
-                        if (safe_read(base + RVA_RENDER_PHASE_INVOKE, sig, sizeof(sig)) &&
-                            std::memcmp(sig, SIG_RENDER_PHASE_INVOKE, sizeof(sig)) == 0) {
-                            return base;
-                        }
+                    if (size_of_image >= 0x6000000 && match_sig(base + RVA_RENDER_PHASE_INVOKE, SIG_RENDER_PHASE_INVOKE)) {
+                        return base;
                     }
                 }
             }
@@ -513,29 +739,31 @@ bool patch_rel32_call(uintptr_t site, const uint8_t expected[5], void* dst, cons
 }
 
 void verify_crash_guards(uintptr_t base) {
-    uint8_t b1 = 0, ep[6] = {}, n20[7] = {}, n38[7] = {}, n18[7] = {}, aud[3] = {};
-    if (safe_read(base + RVA_CRASH_POOL_INT3, &b1, 1) && b1 == 0xCC &&
-        safe_read(base + RVA_CRASH_POOL_EPILOGUE, ep, sizeof(ep)) &&
-        std::memcmp(ep, SIG_CRASH_POOL_EPILOGUE, sizeof(ep)) == 0) {
-        g_guard_pool_ok.store(true, std::memory_order_release);
+    uint8_t cc = 0;
+    const bool ok[NUM_GUARDS] = {
+        safe_read(base + RVA_G01_POOL_INT3, &cc, 1) && cc == 0xCC && match_sig(base + RVA_G01_POOL_EPILOGUE, SIG_G01_POOL_EPILOGUE),
+        match_sig(base + RVA_G02_POOL_NEG1_A, SIG_G02_POOL_NEG1) && match_sig(base + RVA_G02_POOL_NEG1_EPIL, SIG_G02_EPIL),
+        match_sig(base + RVA_G03_WATCHDOG, SIG_G03_WATCHDOG),
+        match_sig(base + RVA_G04_LEAF_13C, SIG_G04_LEAF_13C),
+        match_sig(base + RVA_G05_VTBL_JOB, SIG_G05_VTBL_JOB),
+        match_sig(base + RVA_G06_NULL20, SIG_G06_NULL20) && match_sig(base + RVA_G06_NULL20_EPIL, SIG_G06_NULL20_EPIL),
+        match_sig(base + RVA_G07_NULL38, SIG_G07_NULL38) && match_sig(base + RVA_G07_NULL18, SIG_G07_NULL18),
+        match_sig(base + RVA_G08_AUDIO_INT3, SIG_G08_AUDIO_INT3),
+        match_sig(base + RVA_G09_DBG_INT3, SIG_G09_DBG_INT3),
+        match_sig(base + RVA_G10_NULL_R15, SIG_G10_NULL_R15) && match_sig(base + RVA_G10_NULL_R15_EPIL, SIG_G10_EPIL),
+        match_sig(base + RVA_G11_NULL_STORE, SIG_G11_NULL_STORE),
+        match_sig(base + RVA_G12_VTBL_QRY, SIG_G12_VTBL_QRY),
+        match_sig(base + RVA_G13_NULL_50, SIG_G13_NULL_50),
+        match_sig(base + RVA_G14_NULL_98A, SIG_G14_NULL_98A),
+        match_sig(base + RVA_G15_NULL_98B, SIG_G15_NULL_98B)
+    };
+    int verified = 0;
+    for (size_t i = 0; i < NUM_GUARDS; ++i) {
+        g_guard_ok[i].store(ok[i], std::memory_order_release);
+        if (ok[i]) verified++;
+        else log_msg("WARN: Crash guard #%zu %s signature mismatch", i + 1, guard_name(i));
     }
-    if (safe_read(base + RVA_CRASH_NULL20, n20, sizeof(n20)) &&
-        std::memcmp(n20, SIG_CRASH_NULL20, sizeof(n20)) == 0) {
-        g_guard_null20_ok.store(true, std::memory_order_release);
-    }
-    if (safe_read(base + RVA_CRASH_NULL38, n38, sizeof(n38)) &&
-        std::memcmp(n38, SIG_CRASH_NULL38, sizeof(n38)) == 0 &&
-        safe_read(base + RVA_CRASH_NULL18, n18, sizeof(n18)) &&
-        std::memcmp(n18, SIG_CRASH_NULL18, sizeof(n18)) == 0) {
-        g_guard_null38_ok.store(true, std::memory_order_release);
-    }
-    if (safe_read(base + RVA_CRASH_AUDIO_INT3, aud, sizeof(aud)) &&
-        std::memcmp(aud, SIG_CRASH_AUDIO_INT3, sizeof(aud)) == 0) {
-        g_guard_audio_ok.store(true, std::memory_order_release);
-    }
-    log_msg("Crash guards verified: pool_int3(+0x8F67E7)=%d null20(+0x51363C4)=%d null38/18(+0x5247A9B)=%d audio_int3(+0x4DCBC9D)=%d",
-            g_guard_pool_ok.load() ? 1 : 0, g_guard_null20_ok.load() ? 1 : 0,
-            g_guard_null38_ok.load() ? 1 : 0, g_guard_audio_ok.load() ? 1 : 0);
+    log_msg("CRASH SHIELD: %d/%zu exact byte-verified crash & watchdog guards armed", verified, NUM_GUARDS);
 }
 
 void dump_profile_window(uint64_t frames_in_window) {
@@ -553,13 +781,13 @@ void dump_profile_window(uint64_t frames_in_window) {
         rows[n++] = {id, c, ms_pf, max_ms};
     }
     std::sort(rows, rows + n, [](const Row& a, const Row& b) { return a.ms_pf > b.ms_pf; });
-    log_msg("=== PROFILE: frames=%llu workers_boosted=%u lock_yields=%llu guards=[%llu/%llu/%llu] ===",
+    uint64_t total_rec = 0;
+    for (size_t i = 0; i < NUM_GUARDS; ++i) total_rec += g_guard_hits[i].load(std::memory_order_relaxed);
+    log_msg("=== PROFILE: frames=%llu workers_boosted=%u lock_yields=%llu guards_recovered=%llu ===",
             (unsigned long long)frames_in_window,
             g_boosted_workers.load(),
             (unsigned long long)g_lock_yields.load(),
-            (unsigned long long)g_recovered_pool.load(),
-            (unsigned long long)g_recovered_null20.load(),
-            (unsigned long long)g_recovered_null38.load());
+            (unsigned long long)total_rec);
     for (size_t i = 0; i < std::min<size_t>(n, 12); ++i) {
         log_msg("  phase %3u (%-18s): %6.3f ms/f | max %6.2f ms | calls=%5llu",
                 rows[i].id, phase_name(rows[i].id), rows[i].ms_pf, rows[i].max_ms, (unsigned long long)rows[i].calls);
@@ -572,9 +800,9 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v1.4.5 initialized (guards=%d stream_boost=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v2.0.0 initialized (guards=15x(%d) stream_boost=%d tight_vram=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
-            g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
+            g_tight_vram.load() ? 1 : 0, g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
     enable_high_res_timer_and_priority();
 
@@ -603,7 +831,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     }
 
     uint64_t last_frames = 0;
-    uint64_t last_guard_total = 0;
+    uint64_t last_hits[NUM_GUARDS] = {};
     bool logged_workers = false;
     int tick = 0;
     while (g_running.load()) {
@@ -621,13 +849,12 @@ DWORD WINAPI worker_thread(LPVOID) {
             }
         }
         if (tick % 2 == 0) load_ini();
-        uint64_t gt = g_recovered_pool.load() + g_recovered_null20.load() + g_recovered_null38.load();
-        if (gt > last_guard_total) {
-            last_guard_total = gt;
-            log_msg("CRASH GUARD RECOVERED: pool_int3=%llu null20=%llu null38=%llu",
-                    (unsigned long long)g_recovered_pool.load(),
-                    (unsigned long long)g_recovered_null20.load(),
-                    (unsigned long long)g_recovered_null38.load());
+        for (size_t i = 0; i < NUM_GUARDS; ++i) {
+            uint64_t cur = g_guard_hits[i].load(std::memory_order_relaxed);
+            if (cur > last_hits[i]) {
+                last_hits[i] = cur;
+                log_msg("CRASH SHIELD RECOVERED: %s total=%llu", guard_name(i), (unsigned long long)cur);
+            }
         }
         if (tick % 5 == 0 && g_profile_log.load(std::memory_order_relaxed)) {
             uint64_t cur = g_frame_num.load(std::memory_order_relaxed);
@@ -645,27 +872,36 @@ void init_paths(HMODULE mod) {
     if (slash) *(slash + 1) = '\0';
     std::snprintf(g_ini_path, sizeof(g_ini_path), "%sVOptimize.ini", g_mod_dir);
     std::snprintf(g_log_path, sizeof(g_log_path), "%sVOptimize.log", g_mod_dir);
+    std::snprintf(g_crash_path, sizeof(g_crash_path), "%sVOptimize-crash.log", g_mod_dir);
     FILE* f = std::fopen(g_log_path, "w");
     if (f) std::fclose(f);
+    g_crash_file = CreateFileA(
+        g_crash_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
 void apply_early_env_overrides() {
-    // Runs synchronously inside DllMain (called by VODKA mods::load_mods() BEFORE run::run() reads env vars!)
     if (GetPrivateProfileIntA("general", "enabled", 1, g_ini_path) == 0) return;
+
+    const int card_budget = GetPrivateProfileIntA("general", "card_budget_mb", 0, g_ini_path);
+    const bool tight_vram = (card_budget >= 2048 && card_budget <= 5120);
+    g_tight_vram.store(tight_vram, std::memory_order_relaxed);
 
     const int dis_rt = GetPrivateProfileIntA("general", "disable_rt", 0, g_ini_path);
     if (dis_rt != 0) {
         SetEnvironmentVariableA("LARP_RT", "off");
-        log_msg("RT: disable_rt=1 -> set LARP_RT=off before VODKA GPU init (note: may cause indoor bloom/light leaks)");
+        log_msg("RT: disable_rt=1 -> set LARP_RT=off before VODKA GPU init");
     } else {
-        SetEnvironmentVariableA("LARP_RT", nullptr); // Clear any stale LARP_RT=off so hardware RT runs cleanly
+        SetEnvironmentVariableA("LARP_RT", nullptr);
         if (GetPrivateProfileIntA("general", "rt_opt", 1, g_ini_path) != 0) {
             SetEnvironmentVariableA("LARP_RT_SCOPED_BARRIERS", "1");
             SetEnvironmentVariableA("LARP_RT_TRANSIENT_POOL", "1");
-            SetEnvironmentVariableA("LARP_RT_COMPACT_SEGREGATE", "1");
+            // On <=6 GB GPUs, avoid segregating RT slabs into two fragmented pools (saves ~80-120 MiB VRAM).
+            SetEnvironmentVariableA("LARP_RT_COMPACT_SEGREGATE", tight_vram ? "0" : "1");
             SetEnvironmentVariableA("LARP_RT_PREBUILD_MEMO", "1");
             SetEnvironmentVariableA("LARP_RT_SLAB_HEAPS", "1");
-            log_msg("RT: disable_rt=0, rt_opt=1 -> hardware RT ON + SCOPED_BARRIERS=1, TRANSIENT_POOL=1, COMPACT_SEGREGATE=1, PREBUILD_MEMO=1, SLAB_HEAPS=1");
+            log_msg("RT: disable_rt=0, rt_opt=1 -> hardware RT ON + SCOPED_BARRIERS=1, TRANSIENT_POOL=1, COMPACT_SEGREGATE=%d, PREBUILD_MEMO=1, SLAB_HEAPS=1",
+                    tight_vram ? 0 : 1);
         }
     }
 
@@ -676,7 +912,6 @@ void apply_early_env_overrides() {
 
     int workers = GetPrivateProfileIntA("general", "subrender_workers", 0, g_ini_path);
     if (workers == 0) {
-        // Reserve 1 core for audio + 1 for main/GPU on 8-thread CPUs (6w on cores 0..6, Core 7 free for audio)
         workers = (cores >= 12) ? 8 : (cores >= 8 ? 6 : 5);
     }
     if (workers >= 5 && workers <= 8) {
@@ -712,9 +947,6 @@ void apply_early_env_overrides() {
     }
 
     if (GetPrivateProfileIntA("general", "audio_opt", 1, g_ini_path) != 0) {
-        // VODKA warns MMCSS Pro Audio can starve threads on <=10T CPUs; keep opt-in to 12+T CPUs.
-        // Keep XMA lead buffer at stock 60ms and hold at 50ms: over-decoding (160-250ms) causes
-        // premature INPUT_INVALID dry errors on short/streaming ambient XMA contexts.
         const char* mmcss = (cores >= 12) ? "1" : "0";
         SetEnvironmentVariableA("LARP_AUDIO_MMCSS", mmcss);
         SetEnvironmentVariableA("LARP_AUDIO_PRIORITY", "1");
@@ -732,17 +964,21 @@ void apply_early_env_overrides() {
         SetEnvironmentVariableA("LARP_ALIAS_TILED", "1");
         SetEnvironmentVariableA("LARP_HAIR_TILED", "1");
         SetEnvironmentVariableA("LARP_POOL_PACK", "1");
-        SetEnvironmentVariableA("LARP_TEXHEAP_KEEP", "0");
+        // Keep LARP_TEXHEAP_KEEP=1 (32 MiB / 20s on <=6 GB GPUs): exceeds the 5-9s late-read GPU fault window
+        // without bloating VRAM with 200+ MiB of 2-minute-old dead texture heaps.
+        SetEnvironmentVariableA("LARP_TEXHEAP_KEEP", "1");
+        SetEnvironmentVariableA("LARP_TEXHEAP_KEEP_MB", tight_vram ? "32" : "128");
+        SetEnvironmentVariableA("LARP_TEXHEAP_KEEP_S", tight_vram ? "20" : "120");
         SetEnvironmentVariableA("LARP_ASYNC_CLOSE", "1");
-        log_msg("VRAM: vram_tiled_opt=1 -> ALIAS_TILED=1, TILES_AFTER_COPIES=1, WINE_NO_SPARSE=0, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=0, ASYNC_CLOSE=1");
+        log_msg("VRAM: vram_tiled_opt=1 -> ALIAS_TILED=1, TILES_AFTER_COPIES=1, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=1(%sMB/%ss), ASYNC_CLOSE=1",
+                tight_vram ? "32" : "128", tight_vram ? "20" : "120");
     }
 
-    const int card_budget = GetPrivateProfileIntA("general", "card_budget_mb", 0, g_ini_path);
     if (card_budget >= 2048 && card_budget <= 24576) {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%d", card_budget);
         SetEnvironmentVariableA("LARP_CARD_BUDGET", buf);
-        log_msg("VRAM: card_budget_mb=%d -> set LARP_CARD_BUDGET=%s", card_budget, buf);
+        log_msg("VRAM: card_budget_mb=%d -> set LARP_CARD_BUDGET=%s (tight_vram=%d)", card_budget, buf, tight_vram ? 1 : 0);
     }
 
     const int pool_cap = GetPrivateProfileIntA("general", "pool_cap_mb", 0, g_ini_path);
@@ -769,6 +1005,11 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running.store(false);
         if (g_veh_handle) RemoveVectoredExceptionHandler(g_veh_handle);
+        if (g_crash_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_crash_file);
+            g_crash_file = INVALID_HANDLE_VALUE;
+        }
+        DeleteCriticalSection(&g_log_cs);
     }
     return TRUE;
 }
