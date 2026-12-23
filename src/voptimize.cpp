@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v2.0.0 — Crash-Shield, Low-Latency, Anti-Stutter, Audio & VRAM Hardening Mod for GTA VI (VODKA)
+// VOptimize.asi v2.1.0 — Crash-Shield, Low-Latency, Anti-Stutter, Audio & VRAM Hardening Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
-//  1. 15 Exact Byte-Verified VEH Crash Guards (100% of observed retail build 1.0.2.1 exceptions):
-//       - Root-cause 3->6 pool expansion (+0x5ADA1A2) + pool int3 (+0x8F67E7) & -1 deref (+0x8F68F4/+0x8F68F9)
-//       - 30s Watchdog null-write kill shield (+0x2215C35 -> resets countdown cleanly)
-//       - 11 exact null-pointer & debug-assert recoveries (+0x51EA957, +0x27EFBE, +0x51363C4->+0x51366C5,
-//         +0x5247A9B/+0x5247A5D, +0x4DCBC9D, +0x2279DAA, +0x9C7089, +0x47B7DCB, +0x52501B0,
-//         +0x76290A, +0x5290A1E, +0x68DF2)
-//       - Zero-allocation direct WriteFile crash breadcrumb (VOptimize-crash.log) for any unknown fatal fault.
+//  1. Root-Cause Engine Fixes + 16 Exact Guards + Universal Layer-2 .pdata Crash Shield:
+//       - Root Fix A: Pool 0x1499aad38 expanded 3->6 slots AND forced onto permanent non-paged heap ([pool+0x18]==NULL)
+//         via +0x16CBE87->+0x16CC0B0 thread-local selector (+0x5ADA1A2), preventing view-split/zeroing under live workers.
+//       - Root Fix B: Paged-pool unmap race seal (+0x2216B00 -> +0x2216B20): flushes XMemMapPhysicalPagesScatter (+0xB18DC0)
+//         before releasing lock 0x71B63B8 whenever recursion depth == 1, eliminating physical-page reuse-before-unmap races
+//         across all 596 paged pools with zero overhead on bulk end-of-frame flushes.
+//       - 16 Exact Byte-Verified VEH Crash Guards (+0x52EFDFE, +0x8F67E7, +0x8F68F4/+0x8F68F9, +0x2215C35 watchdog,
+//         +0x51EA957, +0x27EFBE, +0x51363C4->+0x51366C5, +0x5247A9B/+0x5247A5D, +0x4DCBC9D, +0x2279DAA, +0x9C7089,
+//         +0x47B7DCB, +0x52501B0, +0x76290A, +0x5290A1E, +0x68DF2).
+//       - Universal Layer-2 .pdata + RtlVirtualUnwind Fallback Shield (299,257 game functions + leaf functions + NULL
+//         call targets + unseen retail int3/ud2/div0 + last-chance tail VEH after VODKA wcdemand for unseen wild/dangling AVs),
+//         with per-thread 1->2->3 frame anti-loop escalation, circuit breaker, and zero-alloc VOptimize-crash.log telemetry.
 //  2. 6 GB VRAM Crash Prevention:
-//       - Keeps LARP_TEXHEAP_KEEP=1 (64 MiB cap) so emptied texture heaps are never freed under active GPU reads.
+//       - Keeps LARP_TEXHEAP_KEEP=1 (32 MiB / 10s cap) so emptied texture heaps are never freed under active GPU reads.
 //       - Disables RT slab segregation & 2x mip streaming surges when card_budget_mb <= 5120 (6 GB GPUs).
 //  3. High-Resolution Timer + EcoQoS Off + Zero-Syscall Render Worker Scheduling (+0x43C3890).
 //  4. Recursive Lock Contention Backoff (+0xA7C3EE -> +0x6180).
@@ -21,6 +26,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,17 +44,28 @@ constexpr uint8_t SIG_RENDER_PHASE_INVOKE[14] = {
     0x48, 0xFF, 0xE0
 };
 
-// Root-cause pool capacity fix for +0x8F67E7 (pool 0x1499aad38 init at +0x5ADA1A2)
+// Root-cause pool capacity + non-paged heap fix for pool 0x1499aad38 (+0x5ADA1A2 -> +0x16CBE00, +0x16CBE87 -> +0x16CC0B0)
 constexpr uintptr_t RVA_POOL_INIT_CALL      = 0x5ADA1A2;
 constexpr uintptr_t RVA_POOL_INIT_TARGET    = 0x16CBE00;
 constexpr uint8_t SIG_POOL_INIT_CALL[5]     = { 0xE8, 0x59, 0x1C, 0xBF, 0xFB };
+constexpr uintptr_t RVA_PAGED_AVAIL_CALL    = 0x16CBE87;
+constexpr uintptr_t RVA_PAGED_AVAIL_TARGET  = 0x16CC0B0;
+constexpr uint8_t SIG_PAGED_AVAIL_CALL[5]   = { 0xE8, 0x24, 0x02, 0x00, 0x00 };
+
+// Root-cause paged-pool physical-page unmap race seal (+0x2216B00 -> +0x2216B20, lock 0x71B63B8, flush +0xB18DC0)
+constexpr uintptr_t RVA_UNMAP_QUEUE_CALL    = 0x2216B00;
+constexpr uintptr_t RVA_UNMAP_QUEUE_TARGET  = 0x2216B20;
+constexpr uintptr_t RVA_UNMAP_FLUSH_TARGET  = 0x0B18DC0;
+constexpr uintptr_t RVA_UNMAP_LOCK_DEPTH    = 0x71B63B8 + 0x10;
+constexpr uint8_t SIG_UNMAP_QUEUE_CALL[5]   = { 0xE8, 0x1B, 0x00, 0x00, 0x00 };
+constexpr uint8_t SIG_UNMAP_FLUSH[6]        = { 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x15 };
 
 // Recursive lock spin-retry backoff (+0xA7C3EE -> call +0x6180)
 constexpr uintptr_t RVA_LOCK_WAIT_CALL      = 0x0A7C3EE;
 constexpr uintptr_t RVA_LOCK_WAIT_TARGET    = 0x0006180;
 constexpr uint8_t SIG_LOCK_WAIT_CALL[5]     = { 0xE8, 0x8D, 0x9D, 0x58, 0xFF };
 
-// === 15 Exact Byte-Verified Crash Guards (retail build 1.0.2.1 / 930.048.020) ===
+// === 16 Exact Byte-Verified Crash Guards (retail build 1.0.2.1 / 930.048.020) ===
 
 // 1. Pool overflow int3 (+0x8F67E7 -> epilogue +0x8F670C)
 constexpr uintptr_t RVA_G01_POOL_INT3       = 0x08F67E7;
@@ -131,12 +148,19 @@ constexpr uintptr_t RVA_G15_NULL_98B        = 0x0068DF2;
 constexpr uintptr_t RVA_G15_NULL_98B_NEXT   = 0x0068DF9;
 constexpr uint8_t SIG_G15_NULL_98B[7]       = { 0x44, 0x8B, 0x81, 0x98, 0x00, 0x00, 0x00 };
 
+// 16. Zeroed pool slot owner deref (+0x52EFDFE when r14==0 -> zero [rsi+0xc] to skip workers, repair ref, epilogue +0x52EFE80)
+constexpr uintptr_t RVA_G16_POOL_OWNER      = 0x52EFDFE;
+constexpr uintptr_t RVA_G16_POOL_OWNER_EPIL = 0x52EFE80;
+constexpr uint8_t SIG_G16_POOL_OWNER[7]     = { 0x41, 0x8B, 0x8E, 0x8C, 0x0F, 0x00, 0x00 };
+constexpr uint8_t SIG_G16_POOL_EPIL[14]     = { 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5E, 0x41, 0x5F, 0xC3 };
+
 // Verified writable mip/texture streaming globals (larp_game::hooks::MipCounts)
 constexpr uintptr_t RVA_MIP_JOB_LIMITS      = 0x9C3E1C0;
 constexpr uintptr_t RVA_MEM_STREAM_STARVED  = 0x98D26D0;
 
 constexpr size_t MAX_PHASES = 256;
-constexpr size_t NUM_GUARDS = 15;
+constexpr size_t NUM_GUARDS = 16;
+constexpr size_t LOOP_TRACKER_SLOTS = 32;
 
 struct PhaseRecord {
     uint64_t unk0;
@@ -152,20 +176,57 @@ struct PhaseStats {
     std::atomic<uint64_t> max_ticks{0};
 };
 
+// Lock-free per-thread recovery loop & storm tracker (zero heap/TLS allocation inside VEH)
+struct ThreadShieldState {
+    std::atomic<uint32_t> tid{0};
+    uint64_t last_rip{0};
+    uint64_t last_rip_ms{0};
+    uint32_t same_rip_hits{0};
+    uint64_t window_ms{0};
+    uint32_t window_hits{0};
+};
+
 using PoolInitFn = void* (__fastcall*)(void* self, uint32_t count, uint32_t elem_size);
+using PagedAvailFn = uint64_t (__fastcall*)();
+using QueueUnmapFn = void (__fastcall*)(void* va);
+using FlushUnmapFn = void (__fastcall*)();
 using LockWaitFn = uint8_t (__fastcall*)(uintptr_t sem, uint32_t count, uint64_t* snap);
 using NtSetTimerResolutionFn = LONG (NTAPI*)(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution);
+using RtlVirtualUnwindFn = PEXCEPTION_ROUTINE (NTAPI*)(
+    DWORD HandlerType, DWORD64 ImageBase, DWORD64 ControlPc,
+    PRUNTIME_FUNCTION FunctionEntry, PCONTEXT ContextRecord,
+    PVOID* HandlerData, PDWORD64 EstablisherFrame,
+    PKNONVOLATILE_CONTEXT_POINTERS ContextPointers);
 
 PoolInitFn g_orig_pool_init = nullptr;
+PagedAvailFn g_orig_paged_avail = nullptr;
+QueueUnmapFn g_orig_queue_unmap = nullptr;
+FlushUnmapFn g_orig_flush_unmap = nullptr;
 LockWaitFn g_orig_lock_wait = nullptr;
+RtlVirtualUnwindFn g_rtl_virtual_unwind = nullptr;
+thread_local bool tl_force_non_paged_pool = false;
 
 std::atomic<uintptr_t> g_game_base{0};
+std::atomic<uintptr_t> g_code_start{0};
+std::atomic<uintptr_t> g_code_end{0};
+std::atomic<uintptr_t> g_image_end{0};
+std::atomic<const RUNTIME_FUNCTION*> g_pdata{nullptr};
+std::atomic<uint32_t> g_pdata_count{0};
+std::atomic<bool> g_l2_ready{false};
+
 std::atomic<bool> g_guard_ok[NUM_GUARDS];
 std::atomic<uint64_t> g_guard_hits[NUM_GUARDS];
+std::atomic<uint64_t> g_auto_recovered{0};
+std::atomic<uint64_t> g_auto_last_rva{0};
+std::atomic<uint64_t> g_auto_last_caller{0};
+std::atomic<uint32_t> g_auto_logged{0};
+std::atomic<uint64_t> g_unmap_flushes{0};
 std::atomic<uint64_t> g_lock_yields{0};
+ThreadShieldState g_shield_threads[LOOP_TRACKER_SLOTS];
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_crash_guards{true};
+std::atomic<bool> g_universal_shield{true};
 std::atomic<bool> g_streaming_boost{true};
 std::atomic<bool> g_tight_vram{false};
 std::atomic<bool> g_thread_boost{true};
@@ -183,6 +244,7 @@ uint32_t g_orig_mip_limits[3] = {0, 0, 0};
 
 HMODULE g_self = nullptr;
 PVOID g_veh_handle = nullptr;
+std::atomic<PVOID> g_tail_veh_handle{nullptr};
 HANDLE g_crash_file = INVALID_HANDLE_VALUE;
 char g_mod_dir[MAX_PATH] = {};
 char g_ini_path[MAX_PATH] = {};
@@ -207,7 +269,8 @@ const char* guard_name(size_t idx) {
         "vtbl_qry(+0x52501B0)",
         "null_50(+0x76290A)",
         "null_98a(+0x5290A1E)",
-        "null_98b(+0x68DF2)"
+        "null_98b(+0x68DF2)",
+        "pool_owner(+0x52EFDFE)"
     };
     return (idx < NUM_GUARDS) ? kNames[idx] : "unknown";
 }
@@ -304,13 +367,41 @@ void write_fatal_breadcrumb(PEXCEPTION_POINTERS ep, uintptr_t base) {
     FlushFileBuffers(hf);
 }
 
+void write_auto_recovered_breadcrumb(PEXCEPTION_POINTERS ep, uintptr_t base, uintptr_t orig_rip, uintptr_t new_rip, const char* tag, int frames) {
+    if (g_auto_logged.fetch_add(1, std::memory_order_relaxed) >= 128) return;
+    HANDLE hf = g_crash_file;
+    if (hf == INVALID_HANDLE_VALUE || !ep || !ep->ExceptionRecord) return;
+    const auto* er = ep->ExceptionRecord;
+    char buf[512];
+    char* p = buf;
+    char* end = buf + sizeof(buf) - 2;
+    p = append_str(p, end, "AUTO_RECOVERED[");
+    p = append_str(p, end, tag);
+    p = append_str(p, end, "] code=");
+    p = append_hex(p, end, er->ExceptionCode);
+    p = append_str(p, end, " game+");
+    p = append_hex(p, end, (orig_rip >= base) ? (orig_rip - base) : orig_rip);
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        const ULONG_PTR op = er->ExceptionInformation[0];
+        p = append_str(p, end, op == 8 ? " exec=" : (op ? " write=" : " read="));
+        p = append_hex(p, end, static_cast<uint64_t>(er->ExceptionInformation[1]));
+    }
+    p = append_str(p, end, " -> game+");
+    p = append_hex(p, end, (new_rip >= base) ? (new_rip - base) : new_rip);
+    p = append_str(p, end, " frames=");
+    p = append_hex(p, end, static_cast<uint64_t>(frames));
+    *p++ = '\n';
+    DWORD written = 0;
+    WriteFile(hf, buf, static_cast<DWORD>(p - buf), &written, nullptr);
+}
+
 void write_default_ini_if_missing() {
     DWORD attr = GetFileAttributesA(g_ini_path);
     if (attr != INVALID_FILE_ATTRIBUTES) return;
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Crash-Shield, Low-Latency, Audio & VRAM Mod (v2.0.1)\n"
+        "; VOptimize.ini — GTA VI Crash-Shield, Low-Latency, Audio & VRAM Mod (v2.1.0)\n"
         "; Changes hot-reload automatically every ~2 seconds (launch flags apply on startup).\n"
         "\n"
         "[general]\n"
@@ -324,7 +415,8 @@ void write_default_ini_if_missing() {
         "vram_tiled_opt=1        ; Saves ~800 MB VRAM via ALIAS_TILED=1, TILES_AFTER_COPIES=1, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=1\n"
         "card_budget_mb=0        ; 0 = VODKA default (set 3800 on 6 GB GPUs for physical VRAM headroom w/ FSR FG + RT)\n"
         "pool_cap_mb=0           ; 0 = VODKA default (set 2700 on 6 GB GPUs to prevent level-4 refusal storms)\n"
-        "crash_guards=1          ; Root 3->6 pool expansion + ALL 15 byte-verified VEH crash & watchdog guards\n"
+        "crash_guards=1          ; Root non-paged pool + unmap race seal + 16 exact byte-verified VEH crash guards\n"
+        "universal_crash_shield=1 ; Layer-2 .pdata + RtlVirtualUnwind universal fallback for any unseen game crash\n"
         "streaming_job_boost=1   ; Doubles mip streaming caps on >=8 GB GPUs (auto-disabled when card_budget_mb <= 5120)\n"
         "thread_boost=1          ; High-res timer + EcoQoS off + render-worker scheduling (reserves core N-1 on <=10T)\n"
         "lock_backoff=1          ; Yields contended recursive-lock spin loops (+0xA7C3EE) instead of burning CPU\n"
@@ -336,6 +428,7 @@ void write_default_ini_if_missing() {
 void load_ini() {
     g_enabled.store(GetPrivateProfileIntA("general", "enabled", 1, g_ini_path) != 0, std::memory_order_relaxed);
     g_crash_guards.store(GetPrivateProfileIntA("general", "crash_guards", 1, g_ini_path) != 0, std::memory_order_relaxed);
+    g_universal_shield.store(GetPrivateProfileIntA("general", "universal_crash_shield", 1, g_ini_path) != 0, std::memory_order_relaxed);
     g_streaming_boost.store(GetPrivateProfileIntA("general", "streaming_job_boost", 1, g_ini_path) != 0, std::memory_order_relaxed);
     g_thread_boost.store(GetPrivateProfileIntA("general", "thread_boost", 1, g_ini_path) != 0, std::memory_order_relaxed);
     g_lock_backoff.store(GetPrivateProfileIntA("general", "lock_backoff", 1, g_ini_path) != 0, std::memory_order_relaxed);
@@ -373,14 +466,49 @@ void enable_high_res_timer_and_priority() {
     }
 }
 
+uint64_t __fastcall hook_paged_avail_check() {
+    if (tl_force_non_paged_pool) return 0;
+    return g_orig_paged_avail();
+}
+
 void* __fastcall hook_pool_init_0x9660(void* self, uint32_t count, uint32_t elem_size) {
     uint32_t new_count = count;
-    if (g_crash_guards.load(std::memory_order_relaxed) && elem_size == 0x9660 && count > 0 && count <= 64) {
+    const bool force_non_paged = g_crash_guards.load(std::memory_order_relaxed) &&
+                                 elem_size == 0x9660 && count > 0 && count <= 64;
+    if (force_non_paged) {
         new_count = count * 2;
-        log_msg("ROOT FIX: Expanded pool 0x1499aad38 capacity %u -> %u slots (elem=0x%X)",
-                count, new_count, elem_size);
+        tl_force_non_paged_pool = true;
     }
-    return g_orig_pool_init(self, new_count, elem_size);
+
+    void* res = g_orig_pool_init(self, new_count, elem_size);
+
+    if (force_non_paged) {
+        tl_force_non_paged_pool = false;
+        void* paged_meta = self ? *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(self) + 0x18) : nullptr;
+        log_msg("ROOT FIX A: Expanded pool 0x1499aad38 %u -> %u slots (elem=0x%X, paged=%d)",
+                count, new_count, elem_size, paged_meta ? 1 : 0);
+    }
+    return res;
+}
+
+// Root Fix B: Seal cross-thread physical-page unmap-after-reuse race across all 596 paged pools.
+// Called at +0x2216B00 inside +0x2216A60 while recursive lock 0x71B63B8 is held.
+// When recursion depth == 1 (pool destructors +0x21B9400/+0x2A52380/+0x591F06B), +0x2216A60 is about to unlock
+// 0x71B63B8 while the page's physical frame is already on [0x71B6408] and its VA is still queued in 0x71BFF00[].
+// Flushing +0xB18DC0 immediately before unlock eliminates reuse-before-unmap while preserving full 512-page
+// scatter batching during end-of-frame +0xB18CE0 flushes (depth == 2).
+void __fastcall hook_unmap_page_queue(void* va) {
+    g_orig_queue_unmap(va);
+    if (g_crash_guards.load(std::memory_order_relaxed) && g_orig_flush_unmap) {
+        const uintptr_t base = g_game_base.load(std::memory_order_relaxed);
+        if (base != 0) {
+            const uint32_t depth = *reinterpret_cast<const volatile uint32_t*>(base + RVA_UNMAP_LOCK_DEPTH);
+            if (depth == 1) {
+                g_orig_flush_unmap();
+                g_unmap_flushes.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
 }
 
 // Contended recursive-lock backoff wrapper for +0xA7C3EE -> +0x6180
@@ -415,6 +543,208 @@ uint8_t __fastcall hook_lock_wait_backoff(uintptr_t sem, uint32_t count, uint64_
         tl_spins = 0;
     }
     return 0;
+}
+
+// Binary search directly on game_scarlett_master.exe's PE .pdata table (299,257 entries, strictly sorted).
+const RUNTIME_FUNCTION* find_runtime_function(uint32_t rva) {
+    const RUNTIME_FUNCTION* tbl = g_pdata.load(std::memory_order_acquire);
+    const uint32_t n = g_pdata_count.load(std::memory_order_relaxed);
+    if (!tbl || n == 0) return nullptr;
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (tbl[mid].BeginAddress <= rva) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) return nullptr;
+    const RUNTIME_FUNCTION* rf = &tbl[lo - 1];
+    return (rva >= rf->BeginAddress && rva < rf->EndAddress) ? rf : nullptr;
+}
+
+bool unwind_one_frame(uintptr_t base, uintptr_t code_start, uintptr_t code_end, CONTEXT* ctx) {
+    if (!ctx || !g_rtl_virtual_unwind) return false;
+    const uintptr_t rip = static_cast<uintptr_t>(ctx->Rip);
+    if (rip < code_start || rip >= code_end) return false;
+    const uint32_t rva = static_cast<uint32_t>(rip - base);
+    const RUNTIME_FUNCTION* rf = find_runtime_function(rva);
+    if (rf) {
+        CONTEXT tmp = *ctx;
+        PVOID handler_data = nullptr;
+        DWORD64 establisher_frame = 0;
+        g_rtl_virtual_unwind(
+            UNW_FLAG_NHANDLER,
+            static_cast<DWORD64>(base),
+            tmp.Rip,
+            const_cast<PRUNTIME_FUNCTION>(rf),
+            &tmp,
+            &handler_data,
+            &establisher_frame,
+            nullptr);
+        const uintptr_t new_rip = static_cast<uintptr_t>(tmp.Rip);
+        if (new_rip < code_start || new_rip >= code_end) return false;
+        if (new_rip == rip) return false;
+        if (tmp.Rsp < ctx->Rsp + 8 || (tmp.Rsp - ctx->Rsp) > 0x100000ULL || (tmp.Rsp & 7) != 0) return false;
+        *ctx = tmp;
+        ctx->Rax = 0;
+        std::memset(&ctx->Xmm0, 0, sizeof(ctx->Xmm0));
+        return true;
+    }
+    // Win64 leaf function (absent from .pdata => RSP unmodified, return address at [Rsp]).
+    if (ctx->Rsp < 0x10000ULL || (ctx->Rsp & 7) != 0) return false;
+    const uintptr_t ret_addr = *reinterpret_cast<const uintptr_t*>(static_cast<uintptr_t>(ctx->Rsp));
+    if (ret_addr < code_start || ret_addr >= code_end || ret_addr == rip) return false;
+    ctx->Rip = static_cast<DWORD64>(ret_addr);
+    ctx->Rsp += 8;
+    ctx->Rax = 0;
+    std::memset(&ctx->Xmm0, 0, sizeof(ctx->Xmm0));
+    return true;
+}
+
+ThreadShieldState* get_thread_shield_state(uint32_t tid) {
+    for (size_t i = 0; i < LOOP_TRACKER_SLOTS; ++i) {
+        uint32_t cur = g_shield_threads[i].tid.load(std::memory_order_relaxed);
+        if (cur == tid) return &g_shield_threads[i];
+    }
+    for (size_t i = 0; i < LOOP_TRACKER_SLOTS; ++i) {
+        uint32_t expected = 0;
+        if (g_shield_threads[i].tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel)) {
+            return &g_shield_threads[i];
+        }
+    }
+    return &g_shield_threads[tid % LOOP_TRACKER_SLOTS];
+}
+
+// Universal Layer-2 recovery for unseen game faults.
+// allow_any_nonstack_av=false (Layer 1 First=1 VEH): only NULL/neg-offset/non-canonical AV, NULL exec, int3, ud2, div0.
+// allow_any_nonstack_av=true  (Layer 2 First=0 Tail VEH, after VODKA wcdemand): also recovers wild/dangling non-stack AVs.
+bool try_universal_recover(PEXCEPTION_POINTERS ep, uintptr_t base, bool allow_any_nonstack_av) {
+    if (!g_l2_ready.load(std::memory_order_acquire)) return false;
+    if (!g_crash_guards.load(std::memory_order_relaxed) || !g_universal_shield.load(std::memory_order_relaxed)) return false;
+
+    const uintptr_t code_start = g_code_start.load(std::memory_order_relaxed);
+    const uintptr_t code_end   = g_code_end.load(std::memory_order_relaxed);
+    if (code_start == 0 || code_end <= code_start) return false;
+
+    const auto* er = ep->ExceptionRecord;
+    auto* ctx = ep->ContextRecord;
+    const DWORD code = er->ExceptionCode;
+    const uintptr_t orig_rip = static_cast<uintptr_t>(ctx->Rip);
+
+    // Check per-thread loop & storm breaker first (zero allocations)
+    const uint32_t tid = GetCurrentThreadId();
+    ThreadShieldState* st = get_thread_shield_state(tid);
+    const uint64_t now_ms = GetTickCount64();
+    if (now_ms - st->window_ms > 1000) {
+        st->window_ms = now_ms;
+        st->window_hits = 0;
+    }
+    if (st->window_hits >= 256) {
+        return false; // Circuit breaker: prevent infinite recovery storm / freeze
+    }
+
+    int target_frames = 1;
+    if (st->last_rip == orig_rip && (now_ms - st->last_rip_ms) < 250) {
+        if (st->same_rip_hits >= 16) target_frames = 3;
+        else if (st->same_rip_hits >= 3) target_frames = 2;
+    }
+
+    auto record_hit = [&](uintptr_t new_rip, const char* tag, int frames) {
+        if (st->last_rip == orig_rip && (now_ms - st->last_rip_ms) < 250) {
+            st->same_rip_hits++;
+        } else {
+            st->last_rip = orig_rip;
+            st->same_rip_hits = 1;
+        }
+        st->last_rip_ms = now_ms;
+        st->window_hits++;
+        g_auto_recovered.fetch_add(1, std::memory_order_relaxed);
+        g_auto_last_rva.store((orig_rip >= base) ? (orig_rip - base) : orig_rip, std::memory_order_relaxed);
+        g_auto_last_caller.store((new_rip >= base) ? (new_rip - base) : new_rip, std::memory_order_relaxed);
+        write_auto_recovered_breadcrumb(ep, base, orig_rip, new_rip, tag, frames);
+    };
+
+    // Case 0: NULL / low function-pointer call (e.g. call rax when rax == 0 -> DEP/NX exec AV at rip < 0x10000)
+    if (code == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 &&
+        er->ExceptionInformation[0] == 8 && orig_rip < 0x10000ULL) {
+        if (ctx->Rsp >= 0x10000ULL && (ctx->Rsp & 7) == 0) {
+            const uintptr_t ret_addr = *reinterpret_cast<const uintptr_t*>(static_cast<uintptr_t>(ctx->Rsp));
+            if (ret_addr >= code_start && ret_addr < code_end) {
+                ctx->Rip = static_cast<DWORD64>(ret_addr);
+                ctx->Rsp += 8;
+                ctx->Rax = 0;
+                std::memset(&ctx->Xmm0, 0, sizeof(ctx->Xmm0));
+                record_hit(ret_addr, "null_call", 1);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // All remaining cases strictly require RIP inside game_scarlett_master.exe .text
+    if (orig_rip < code_start || orig_rip >= code_end) return false;
+
+    const char* tag = nullptr;
+    bool allow_int3_step = false;
+
+    if (code == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        const uint64_t fault_addr = static_cast<uint64_t>(er->ExceptionInformation[1]);
+        const bool is_null_like = (fault_addr < 0x100000ULL) || (fault_addr >= 0xFFFFFFFFFF000000ULL);
+        if (is_null_like) {
+            tag = "null_av";
+        } else if (allow_any_nonstack_av) {
+            // Never interfere with thread stack guard growth (TEB gs:0x08 StackBase, gs:0x10 StackLimit)
+            const uint64_t stack_base  = __readgsqword(0x08);
+            const uint64_t stack_limit = __readgsqword(0x10);
+            const uint64_t stack_low   = (stack_limit > 0x20000ULL) ? (stack_limit - 0x20000ULL) : 0;
+            if (fault_addr >= stack_low && fault_addr <= stack_base) {
+                return false;
+            }
+            tag = "tail_av";
+        } else {
+            return false;
+        }
+    } else if (code == EXCEPTION_BREAKPOINT) {
+        if (*reinterpret_cast<const uint8_t*>(orig_rip) != 0xCC) return false;
+        tag = "int3";
+        allow_int3_step = (target_frames == 1);
+    } else if (code == EXCEPTION_INT_DIVIDE_BY_ZERO) {
+        tag = "div0";
+    } else if (code == EXCEPTION_ILLEGAL_INSTRUCTION) {
+        // Only recover explicit ud2 (0x0F 0x0B) assert traps; never touch AMD instructions emulated by VODKA.
+        if (orig_rip + 1 >= code_end) return false;
+        const auto* b = reinterpret_cast<const uint8_t*>(orig_rip);
+        if (b[0] != 0x0F || b[1] != 0x0B) return false;
+        tag = "ud2";
+    } else {
+        return false;
+    }
+
+    // Inline retail assert int3 (next byte inside same function and not 0xCC padding): step 1 byte cleanly.
+    if (allow_int3_step && orig_rip + 1 < code_end) {
+        const uint8_t next_byte = *reinterpret_cast<const uint8_t*>(orig_rip + 1);
+        const RUNTIME_FUNCTION* rf = find_runtime_function(static_cast<uint32_t>(orig_rip - base));
+        if (next_byte != 0xCC && (!rf || (orig_rip + 1 - base) < rf->EndAddress)) {
+            ctx->Rip = static_cast<DWORD64>(orig_rip + 1);
+            record_hit(orig_rip + 1, "int3_step", 0);
+            return true;
+        }
+    }
+
+    // Cleanly unwind 1..target_frames via PE .pdata + RtlVirtualUnwind
+    CONTEXT work = *ctx;
+    int unwound = 0;
+    for (int f = 0; f < target_frames; ++f) {
+        if (!unwind_one_frame(base, code_start, code_end, &work)) break;
+        unwound++;
+    }
+    if (unwound == 0) return false;
+
+    *ctx = work;
+    record_hit(static_cast<uintptr_t>(work.Rip), tag, unwound);
+    return true;
 }
 
 LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
@@ -538,15 +868,63 @@ LONG CALLBACK voptimize_veh(PEXCEPTION_POINTERS ep) {
             g_guard_hits[14].fetch_add(1, std::memory_order_relaxed);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // Guard 16: Zeroed pool slot owner deref (+0x52EFDFE when r14==0)
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_guard_ok[15].load(std::memory_order_relaxed) &&
+            rip == base + RVA_G16_POOL_OWNER && ctx->R14 == 0) {
+            if (ctx->Rsi >= 0x10000ULL) {
+                // Zero [rsi+0xc] so caller +0x8F6946 skips spawning 8 worker jobs on dead slot;
+                // ensure refcount [rsi+0x964c] >= 1 so +0x8F6703 decrements cleanly to 0 and frees slot.
+                *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(ctx->Rsi) + 0xC) = 0;
+                auto* ref = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(ctx->Rsi) + 0x964C);
+                if (*ref == 0) *ref = 1;
+            }
+            ctx->Rip = static_cast<DWORD64>(base + RVA_G16_POOL_OWNER_EPIL);
+            g_guard_hits[15].fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        // Layer 2 (safe early pass): recover unseen NULL/neg-offset AVs, NULL calls, int3, ud2, div0
+        // immediately without interfering with VODKA's wcdemand demand-paging VEH.
+        if (try_universal_recover(ep, base, false)) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
 
-    // Zero-allocation breadcrumb for any unknown fatal fault (excludes benign loader/C++ probes).
+    // If tail VEH is not yet armed, record fatal breadcrumb right here (excluding wcdemand non-NULL AV probes).
+    if (!g_tail_veh_handle.load(std::memory_order_acquire)) {
+        if (code == EXCEPTION_BREAKPOINT || code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
+            code == EXCEPTION_STACK_OVERFLOW || code == 0xC0000374u || code == 0xC0000409u) {
+            write_fatal_breadcrumb(ep, base);
+        } else if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+            const uint64_t fa = static_cast<uint64_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+            const uintptr_t img_end = g_image_end.load(std::memory_order_relaxed);
+            if ((fa < 0x100000ULL || fa >= 0xFFFFFFFFFF000000ULL) &&
+                rip >= base && rip < (img_end ? img_end : base + 0x10000000ULL)) {
+                write_fatal_breadcrumb(ep, base);
+            }
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// Last-chance tail VEH (registered with First=0 AFTER frame >= 10, strictly behind VODKA's wcdemand & AMD VEHs).
+// Only sees faults that VODKA's own VEHs declined to handle — i.e., genuine imminent crashes!
+LONG CALLBACK voptimize_last_chance_veh(PEXCEPTION_POINTERS ep) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t base = g_game_base.load(std::memory_order_acquire);
+    if (base == 0) return EXCEPTION_CONTINUE_SEARCH;
+
+    if (try_universal_recover(ep, base, true)) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    const uintptr_t rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
     if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_BREAKPOINT ||
         code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_STACK_OVERFLOW ||
-        code == 0xC0000374u /* STATUS_HEAP_CORRUPTION */ ||
-        code == 0xC0000409u /* STATUS_STACK_BUFFER_OVERRUN */) {
-        // Skip VODKA's expected parachute/AMD-instruction probes (only record inside game image or fatal faults)
-        if (code != EXCEPTION_ACCESS_VIOLATION || (rip >= base && rip < base + 0x10000000ULL)) {
+        code == 0xC0000374u || code == 0xC0000409u) {
+        const uintptr_t img_end = g_image_end.load(std::memory_order_relaxed);
+        if (code != EXCEPTION_ACCESS_VIOLATION || (rip >= base && rip < (img_end ? img_end : base + 0x10000000ULL))) {
             write_fatal_breadcrumb(ep, base);
         }
     }
@@ -738,6 +1116,92 @@ bool patch_rel32_call(uintptr_t site, const uint8_t expected[5], void* dst, cons
     return true;
 }
 
+void init_pdata_shield(uintptr_t base) {
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (ntdll) {
+        g_rtl_virtual_unwind = reinterpret_cast<RtlVirtualUnwindFn>(GetProcAddress(ntdll, "RtlVirtualUnwind"));
+    }
+    if (!g_rtl_virtual_unwind) {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) g_rtl_virtual_unwind = reinterpret_cast<RtlVirtualUnwindFn>(GetProcAddress(k32, "RtlVirtualUnwind"));
+    }
+
+    uint8_t hdr[0x1000];
+    if (!safe_read(base, hdr, sizeof(hdr))) {
+        log_msg("WARN: Layer-2 shield could not read game PE header");
+        return;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hdr);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > sizeof(hdr)) {
+        log_msg("WARN: Layer-2 shield invalid PE header");
+        return;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(hdr + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+
+    const uint32_t size_of_image = nt->OptionalHeader.SizeOfImage;
+    g_image_end.store(base + size_of_image, std::memory_order_relaxed);
+
+    uintptr_t text_start = 0, text_end = 0;
+    const size_t sec_off = static_cast<size_t>(dos->e_lfanew) + FIELD_OFFSET(IMAGE_NT_HEADERS64, OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader;
+    const uint16_t nsec = nt->FileHeader.NumberOfSections;
+    if (sec_off + static_cast<size_t>(nsec) * sizeof(IMAGE_SECTION_HEADER) <= sizeof(hdr)) {
+        const auto* secs = reinterpret_cast<const IMAGE_SECTION_HEADER*>(hdr + sec_off);
+        for (uint16_t i = 0; i < nsec; ++i) {
+            if (std::memcmp(secs[i].Name, ".text", 5) == 0) {
+                text_start = base + secs[i].VirtualAddress;
+                text_end   = text_start + secs[i].Misc.VirtualSize;
+                break;
+            }
+        }
+    }
+    if (text_start == 0) {
+        text_start = base + nt->OptionalHeader.BaseOfCode;
+        text_end   = text_start + nt->OptionalHeader.SizeOfCode;
+    }
+    g_code_start.store(text_start, std::memory_order_relaxed);
+    g_code_end.store(text_end, std::memory_order_relaxed);
+
+    const auto& exc_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (exc_dir.VirtualAddress == 0 || exc_dir.Size < sizeof(RUNTIME_FUNCTION) || !g_rtl_virtual_unwind) {
+        log_msg("WARN: Layer-2 shield unavailable (pdata_va=0x%X pdata_sz=0x%X unwind=%p)",
+                exc_dir.VirtualAddress, exc_dir.Size, reinterpret_cast<void*>(g_rtl_virtual_unwind));
+        return;
+    }
+
+    const uint32_t count = exc_dir.Size / sizeof(RUNTIME_FUNCTION);
+    const auto* tbl = reinterpret_cast<const RUNTIME_FUNCTION*>(base + exc_dir.VirtualAddress);
+    // Verify first and last RUNTIME_FUNCTION entries are readable & ordered
+    RUNTIME_FUNCTION first_rf{}, last_rf{};
+    if (!safe_read(reinterpret_cast<uintptr_t>(&tbl[0]), &first_rf, sizeof(first_rf)) ||
+        !safe_read(reinterpret_cast<uintptr_t>(&tbl[count - 1]), &last_rf, sizeof(last_rf)) ||
+        first_rf.BeginAddress >= last_rf.BeginAddress) {
+        log_msg("WARN: Layer-2 shield .pdata readability/order check failed");
+        return;
+    }
+
+    g_pdata_count.store(count, std::memory_order_relaxed);
+    g_pdata.store(tbl, std::memory_order_release);
+
+    // Self-test binary search on 3 known non-leaf functions and 1 known leaf function
+    const auto* rf1 = find_runtime_function(RVA_G16_POOL_OWNER);
+    const auto* rf2 = find_runtime_function(RVA_G06_NULL20);
+    const auto* rf3 = find_runtime_function(RVA_G02_POOL_NEG1_A);
+    const auto* rf_leaf = find_runtime_function(RVA_G04_LEAF_13C);
+    const bool pass = (rf1 && rf1->BeginAddress == 0x52EFDE0) &&
+                      (rf2 && rf2->BeginAddress == 0x5136380) &&
+                      (rf3 && rf3->BeginAddress == 0x08F68C0) &&
+                      (rf_leaf == nullptr);
+    g_l2_ready.store(pass, std::memory_order_release);
+    log_msg("CRASH SHIELD L2: Universal .pdata + RtlVirtualUnwind shield %s (%u functions, .text +0x%llX..+0x%llX, self-test=%s)",
+            pass ? "ARMED" : "DISABLED",
+            count,
+            static_cast<unsigned long long>(text_start - base),
+            static_cast<unsigned long long>(text_end - base),
+            pass ? "PASS" : "FAIL");
+}
+
 void verify_crash_guards(uintptr_t base) {
     uint8_t cc = 0;
     const bool ok[NUM_GUARDS] = {
@@ -755,7 +1219,8 @@ void verify_crash_guards(uintptr_t base) {
         match_sig(base + RVA_G12_VTBL_QRY, SIG_G12_VTBL_QRY),
         match_sig(base + RVA_G13_NULL_50, SIG_G13_NULL_50),
         match_sig(base + RVA_G14_NULL_98A, SIG_G14_NULL_98A),
-        match_sig(base + RVA_G15_NULL_98B, SIG_G15_NULL_98B)
+        match_sig(base + RVA_G15_NULL_98B, SIG_G15_NULL_98B),
+        match_sig(base + RVA_G16_POOL_OWNER, SIG_G16_POOL_OWNER) && match_sig(base + RVA_G16_POOL_OWNER_EPIL, SIG_G16_POOL_EPIL)
     };
     int verified = 0;
     for (size_t i = 0; i < NUM_GUARDS; ++i) {
@@ -763,7 +1228,7 @@ void verify_crash_guards(uintptr_t base) {
         if (ok[i]) verified++;
         else log_msg("WARN: Crash guard #%zu %s signature mismatch", i + 1, guard_name(i));
     }
-    log_msg("CRASH SHIELD: %d/%zu exact byte-verified crash & watchdog guards armed", verified, NUM_GUARDS);
+    log_msg("CRASH SHIELD L1: %d/%zu exact byte-verified crash & watchdog guards armed", verified, NUM_GUARDS);
 }
 
 void dump_profile_window(uint64_t frames_in_window) {
@@ -800,9 +1265,10 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v2.0.1 initialized (guards=15x(%d) stream_boost=%d tight_vram=%d thread_boost=%d lock_backoff=%d)",
-            g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
-            g_tight_vram.load() ? 1 : 0, g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
+    log_msg("VOptimize v2.1.0 initialized (guards=16x(%d)+L2(%d) stream_boost=%d tight_vram=%d thread_boost=%d lock_backoff=%d)",
+            g_crash_guards.load() ? 1 : 0, g_universal_shield.load() ? 1 : 0,
+            g_streaming_boost.load() ? 1 : 0, g_tight_vram.load() ? 1 : 0,
+            g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
     enable_high_res_timer_and_priority();
 
@@ -817,10 +1283,24 @@ DWORD WINAPI worker_thread(LPVOID) {
     g_game_base.store(game_base, std::memory_order_release);
     log_msg("Found game_scarlett_master.exe at 0x%llX", (unsigned long long)game_base);
     verify_crash_guards(game_base);
+    init_pdata_shield(game_base);
+
+    g_orig_paged_avail = reinterpret_cast<PagedAvailFn>(game_base + RVA_PAGED_AVAIL_TARGET);
+    patch_rel32_call(game_base + RVA_PAGED_AVAIL_CALL, SIG_PAGED_AVAIL_CALL,
+                     reinterpret_cast<void*>(&hook_paged_avail_check), "non-paged pool selector");
 
     g_orig_pool_init = reinterpret_cast<PoolInitFn>(game_base + RVA_POOL_INIT_TARGET);
     patch_rel32_call(game_base + RVA_POOL_INIT_CALL, SIG_POOL_INIT_CALL,
-                     reinterpret_cast<void*>(&hook_pool_init_0x9660), "root-cause pool expander");
+                     reinterpret_cast<void*>(&hook_pool_init_0x9660), "root-cause non-paged pool expander");
+
+    if (match_sig(game_base + RVA_UNMAP_FLUSH_TARGET, SIG_UNMAP_FLUSH)) {
+        g_orig_queue_unmap = reinterpret_cast<QueueUnmapFn>(game_base + RVA_UNMAP_QUEUE_TARGET);
+        g_orig_flush_unmap = reinterpret_cast<FlushUnmapFn>(game_base + RVA_UNMAP_FLUSH_TARGET);
+        patch_rel32_call(game_base + RVA_UNMAP_QUEUE_CALL, SIG_UNMAP_QUEUE_CALL,
+                         reinterpret_cast<void*>(&hook_unmap_page_queue), "paged-pool unmap race seal");
+    } else {
+        log_msg("WARN: paged-pool unmap flush signature mismatch at +0x%llX", (unsigned long long)RVA_UNMAP_FLUSH_TARGET);
+    }
 
     g_orig_lock_wait = reinterpret_cast<LockWaitFn>(game_base + RVA_LOCK_WAIT_TARGET);
     patch_rel32_call(game_base + RVA_LOCK_WAIT_CALL, SIG_LOCK_WAIT_CALL,
@@ -832,12 +1312,23 @@ DWORD WINAPI worker_thread(LPVOID) {
 
     uint64_t last_frames = 0;
     uint64_t last_hits[NUM_GUARDS] = {};
+    uint64_t last_auto = 0;
+    uint64_t last_flushes = 0;
     bool logged_workers = false;
     int tick = 0;
     while (g_running.load()) {
         Sleep(1000);
         tick++;
         update_streaming_job_limits(game_base);
+        // Arm last-chance tail VEH (First=0) once in-world rendering has started (frame >= 10),
+        // guaranteeing it sits strictly behind VODKA's wcdemand & AMD-emulation VEHs.
+        if (!g_tail_veh_handle.load(std::memory_order_relaxed) && g_l2_ready.load(std::memory_order_relaxed) &&
+            g_frame_num.load(std::memory_order_relaxed) >= 10) {
+            PVOID h = AddVectoredExceptionHandler(0, voptimize_last_chance_veh);
+            g_tail_veh_handle.store(h, std::memory_order_release);
+            log_msg("CRASH SHIELD L2: Last-chance tail VEH armed (post-wcdemand, frame=%llu)",
+                    (unsigned long long)g_frame_num.load(std::memory_order_relaxed));
+        }
         if (!logged_workers && g_frame_num.load(std::memory_order_relaxed) >= 150) {
             logged_workers = true;
             const uint32_t cores = g_logical_cores.load(std::memory_order_relaxed);
@@ -853,8 +1344,22 @@ DWORD WINAPI worker_thread(LPVOID) {
             uint64_t cur = g_guard_hits[i].load(std::memory_order_relaxed);
             if (cur > last_hits[i]) {
                 last_hits[i] = cur;
-                log_msg("CRASH SHIELD RECOVERED: %s total=%llu", guard_name(i), (unsigned long long)cur);
+                log_msg("CRASH SHIELD L1 RECOVERED: %s total=%llu", guard_name(i), (unsigned long long)cur);
             }
+        }
+        uint64_t cur_auto = g_auto_recovered.load(std::memory_order_relaxed);
+        if (cur_auto > last_auto) {
+            last_auto = cur_auto;
+            log_msg("CRASH SHIELD L2 AUTO-RECOVERED: total=%llu last=game+0x%llX -> game+0x%llX",
+                    (unsigned long long)cur_auto,
+                    (unsigned long long)g_auto_last_rva.load(std::memory_order_relaxed),
+                    (unsigned long long)g_auto_last_caller.load(std::memory_order_relaxed));
+        }
+        uint64_t cur_flushes = g_unmap_flushes.load(std::memory_order_relaxed);
+        if (cur_flushes > last_flushes && (tick % 10 == 0 || last_flushes == 0)) {
+            last_flushes = cur_flushes;
+            log_msg("ROOT FIX B: Sealed %llu single-depth paged-pool unmap(s) before lock release",
+                    (unsigned long long)cur_flushes);
         }
         if (tick % 5 == 0 && g_profile_log.load(std::memory_order_relaxed)) {
             uint64_t cur = g_frame_num.load(std::memory_order_relaxed);
@@ -1004,6 +1509,8 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
         if (th) CloseHandle(th);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running.store(false);
+        PVOID th = g_tail_veh_handle.exchange(nullptr, std::memory_order_acq_rel);
+        if (th) RemoveVectoredExceptionHandler(th);
         if (g_veh_handle) RemoveVectoredExceptionHandler(g_veh_handle);
         if (g_crash_file != INVALID_HANDLE_VALUE) {
             CloseHandle(g_crash_file);
