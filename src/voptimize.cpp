@@ -310,7 +310,7 @@ void write_default_ini_if_missing() {
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Crash-Shield, Low-Latency, Audio & VRAM Mod (v2.0.0)\n"
+        "; VOptimize.ini — GTA VI Crash-Shield, Low-Latency, Audio & VRAM Mod (v2.0.1)\n"
         "; Changes hot-reload automatically every ~2 seconds (launch flags apply on startup).\n"
         "\n"
         "[general]\n"
@@ -323,7 +323,7 @@ void write_default_ini_if_missing() {
         "anti_stutter=1          ; LAZY_PIPELINES=1, PW=2/4, NV_COMPILER_PRIO=-2, DEFER_LISTS=0, SEND_AS_PREPARED=0, COMPACT=worker\n"
         "vram_tiled_opt=1        ; Saves ~800 MB VRAM via ALIAS_TILED=1, TILES_AFTER_COPIES=1, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=1\n"
         "card_budget_mb=0        ; 0 = VODKA default (set 3800 on 6 GB GPUs for physical VRAM headroom w/ FSR FG + RT)\n"
-        "pool_cap_mb=0           ; 0 = VODKA default (set 2500 on 6 GB GPUs to prevent level-4 pool exhaustion)\n"
+        "pool_cap_mb=0           ; 0 = VODKA default (set 2700 on 6 GB GPUs to prevent level-4 refusal storms)\n"
         "crash_guards=1          ; Root 3->6 pool expansion + ALL 15 byte-verified VEH crash & watchdog guards\n"
         "streaming_job_boost=1   ; Doubles mip streaming caps on >=8 GB GPUs (auto-disabled when card_budget_mb <= 5120)\n"
         "thread_boost=1          ; High-res timer + EcoQoS off + render-worker scheduling (reserves core N-1 on <=10T)\n"
@@ -800,7 +800,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v2.0.0 initialized (guards=15x(%d) stream_boost=%d tight_vram=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v2.0.1 initialized (guards=15x(%d) stream_boost=%d tight_vram=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_streaming_boost.load() ? 1 : 0,
             g_tight_vram.load() ? 1 : 0, g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
 
@@ -964,14 +964,14 @@ void apply_early_env_overrides() {
         SetEnvironmentVariableA("LARP_ALIAS_TILED", "1");
         SetEnvironmentVariableA("LARP_HAIR_TILED", "1");
         SetEnvironmentVariableA("LARP_POOL_PACK", "1");
-        // Keep LARP_TEXHEAP_KEEP=1 (32 MiB / 20s on <=6 GB GPUs): exceeds the 5-9s late-read GPU fault window
-        // without bloating VRAM with 200+ MiB of 2-minute-old dead texture heaps.
+        // Keep LARP_TEXHEAP_KEEP=1 (32 MiB / 10s on <=6 GB GPUs): exceeds the 5-9s late-read GPU fault window
+        // while keeping kept-heap residency tightly bounded alongside per-heap dedup & async reaping.
         SetEnvironmentVariableA("LARP_TEXHEAP_KEEP", "1");
         SetEnvironmentVariableA("LARP_TEXHEAP_KEEP_MB", tight_vram ? "32" : "128");
-        SetEnvironmentVariableA("LARP_TEXHEAP_KEEP_S", tight_vram ? "20" : "120");
+        SetEnvironmentVariableA("LARP_TEXHEAP_KEEP_S", tight_vram ? "10" : "120");
         SetEnvironmentVariableA("LARP_ASYNC_CLOSE", "1");
         log_msg("VRAM: vram_tiled_opt=1 -> ALIAS_TILED=1, TILES_AFTER_COPIES=1, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=1(%sMB/%ss), ASYNC_CLOSE=1",
-                tight_vram ? "32" : "128", tight_vram ? "20" : "120");
+                tight_vram ? "32" : "128", tight_vram ? "10" : "120");
     }
 
     if (card_budget >= 2048 && card_budget <= 24576) {
