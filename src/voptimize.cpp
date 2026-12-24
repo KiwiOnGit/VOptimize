@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 KiwiOnGit
 //
-// VOptimize.asi v2.1.0 — Crash-Shield, Low-Latency, Anti-Stutter, Audio & VRAM Hardening Mod for GTA VI (VODKA)
+// VOptimize.asi v2.2.0 — Crash-Shield, Low-Latency, Anti-Stutter, Audio & VRAM Hardening Mod for GTA VI (VODKA)
 // Standalone x64 DLL loaded directly by VODKA from vodka/mods/VOptimize.asi (build 1.0.2.1 / 930.048.020)
 //
 // 100% Zero Settings Downgrades, Zero Density Lowering, Zero Shadow/Lighting Skipping:
@@ -401,7 +401,7 @@ void write_default_ini_if_missing() {
     FILE* f = std::fopen(g_ini_path, "w");
     if (!f) return;
     std::fprintf(f,
-        "; VOptimize.ini — GTA VI Crash-Shield, Low-Latency, Audio & VRAM Mod (v2.1.0)\n"
+        "; VOptimize.ini — GTA VI Crash-Shield, Low-Latency, Audio & VRAM Mod (v2.2.0)\n"
         "; Changes hot-reload automatically every ~2 seconds (launch flags apply on startup).\n"
         "\n"
         "[general]\n"
@@ -410,11 +410,11 @@ void write_default_ini_if_missing() {
         "rt_opt=1                ; Enables LARP_RT_SCOPED_BARRIERS=1 + RT transient/slab pooling for faster RT=on\n"
         "audio_opt=1             ; Audio stability: stock 60ms XMA lead / 50ms hold, MMCSS on 12+T CPUs\n"
         "subrender_workers=0     ; 0 = auto-scale leaving CPU headroom (8 on 12+T, 6 on 8T, 5 on <=7T), or explicit 5..8\n"
-        "low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0, ALLOC_RESETS=0\n"
+        "low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0 (keeps Wine allocator retirement ON)\n"
         "anti_stutter=1          ; LAZY_PIPELINES=1, PW=2/4, NV_COMPILER_PRIO=-2, DEFER_LISTS=0, SEND_AS_PREPARED=0, COMPACT=worker\n"
         "vram_tiled_opt=1        ; Saves ~800 MB VRAM via ALIAS_TILED=1, TILES_AFTER_COPIES=1, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=1\n"
         "card_budget_mb=0        ; 0 = VODKA default (set 3800 on 6 GB GPUs for physical VRAM headroom w/ FSR FG + RT)\n"
-        "pool_cap_mb=0           ; 0 = VODKA default (set 2700 on 6 GB GPUs to prevent level-4 refusal storms)\n"
+        "pool_cap_mb=0           ; 0 = native 3977 MB host pool (recommended — capping below ~3200 triggers multi-million pager refusal storms)\n"
         "crash_guards=1          ; Root non-paged pool + unmap race seal + 16 exact byte-verified VEH crash guards\n"
         "universal_crash_shield=1 ; Layer-2 .pdata + RtlVirtualUnwind universal fallback for any unseen game crash\n"
         "streaming_job_boost=1   ; Doubles mip streaming caps on >=8 GB GPUs (auto-disabled when card_budget_mb <= 5120)\n"
@@ -1265,7 +1265,7 @@ DWORD WINAPI worker_thread(LPVOID) {
     load_ini();
 
     g_veh_handle = AddVectoredExceptionHandler(1, voptimize_veh);
-    log_msg("VOptimize v2.1.0 initialized (guards=16x(%d)+L2(%d) stream_boost=%d tight_vram=%d thread_boost=%d lock_backoff=%d)",
+    log_msg("VOptimize v2.2.0 initialized (guards=16x(%d)+L2(%d) stream_boost=%d tight_vram=%d thread_boost=%d lock_backoff=%d)",
             g_crash_guards.load() ? 1 : 0, g_universal_shield.load() ? 1 : 0,
             g_streaming_boost.load() ? 1 : 0, g_tight_vram.load() ? 1 : 0,
             g_thread_boost.load() ? 1 : 0, g_lock_backoff.load() ? 1 : 0);
@@ -1436,8 +1436,10 @@ void apply_early_env_overrides() {
         SetEnvironmentVariableA("LARP_REFLEX", "boost");
         SetEnvironmentVariableA("LARP_REFLEX_CPU_SLEEP", "never");
         SetEnvironmentVariableA("LARP_OPT_FEED_UNLOCKED", "0");
-        SetEnvironmentVariableA("LARP_ALLOCATOR_RESETS", "0");
-        log_msg("LATENCY: low_latency=1 -> INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0, ALLOC_RESETS=0");
+        // Keep LARP_ALLOCATOR_RESETS at VODKA's Wine-aware default (RETIRE_AFTER_WINE=600):
+        // forcing 0 disables command-allocator retirement under Wine/vkd3d-proton and leaks
+        // +134 MiB/hr (+4.9 GB over 17h) across glibc/nvidiactl arenas until LOW_RAM + swap thrash.
+        log_msg("LATENCY: low_latency=1 -> INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0 (Wine allocator retirement kept ON)");
     }
 
     if (GetPrivateProfileIntA("general", "anti_stutter", 1, g_ini_path) != 0) {

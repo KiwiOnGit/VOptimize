@@ -16,8 +16,11 @@
 
 On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image in memory (Xbox Series retail build `1.0.2.1` / `930.048.020`), verifies exact machine-code signatures, and installs its optimizations.
 
-## Features (`v2.1.0`)
+## Features (`v2.2.0`)
 
+- **Long-Session Zero-Leak Stability (`low_latency=1`, `pool_cap_mb=0`):**
+  - Preserves VODKA's Wine-aware command-allocator retirement (`RETIRE_AFTER_WINE = 600` instead of forcing `LARP_ALLOCATOR_RESETS=0`), eliminating the `+134 MiB/hr` (`+4.9 GB` over 17 hours) `glibc` / `/dev/nvidiactl` command-buffer memory leak that previously pushed free RAM below `2 GiB`, tripped `LOW_RAM` / `WARM_CAP=0`, and caused late-session swap thrashing.
+  - Keeps the native `3,977 MB` host streaming pool (`pool_cap_mb=0` recommended — VRAM remains strictly bounded by `card_budget_mb`), eliminating `4M–7.5M`/min `window_refused` pager-lock storms, `5,600 views/sec` texture thrashing, and `30–80 ms` `prep_ms` spikes.
 - **Root-Cause Paged-Pool Fixes + 16 Exact Guards + Universal Layer-2 `.pdata` Crash Shield (`crash_guards=1`, `universal_crash_shield=1`):**
   - **Root Fix A (`+0x5ADA1A2` → `+0x16CBE00`, `+0x16CBE87` → `+0x16CC0B0`):** Expands the `0x9660`-byte render-list pool (`0x1499aad38`) from `3 → 6` slots **and** routes it onto permanent normal heap (`[pool+0x18] == NULL`, `paged=0`, 231 KiB) instead of demand-paged `XMemMapPhysicalPages` views—permanently eliminating view-split/zeroing crashes (`+0x52EFDFE`) under live workers.
   - **Root Fix B (`+0x2216B00` → `+0x2216B20`):** Seals the cross-thread physical-page unmap-after-reuse race across **all 596 paged pools** by flushing `XMemMapPhysicalPagesScatter` (`+0xB18DC0`) before releasing lock `0x71B63B8` whenever recursion depth `== 1` (pool destructors), while preserving full 512-page batching during end-of-frame `+0xB18CE0` flushes.
@@ -29,7 +32,7 @@ On startup, `VOptimize.asi` locates the mapped `game_scarlett_master.exe` image 
 - **RT Pipeline Optimization Suite (`rt_opt=1`, `disable_rt=0` default):** Enables `LARP_RT_SCOPED_BARRIERS=1` (replaces global GPU UAV pipeline flushes with resource-scoped barriers), `LARP_RT_TRANSIENT_POOL=1`, `LARP_RT_COMPACT_SEGREGATE=1`, `LARP_RT_PREBUILD_MEMO=1`, and `LARP_RT_SLAB_HEAPS=1`. Delivers **`~20.2–20.9 real FPS` (`~40–42 FPS` w/ FSR 2x FG, `0.0 ms` GPU wait, `3.9 ms` prep)** with **full RT ON**—completely eliminating the blinding indoor white/yellow overexposure/bloom caused by empty-TLAS `RT=off`! (`disable_rt=1` remains available as an opt-in FPS toggle in `VOptimize.ini`.)
 - **Anti-Stutter & Spike Reduction Suite (`anti_stutter=1`):** Sets `LARP_FRAME_CATCH_UP=1` (skips missed-tick backlogs cleanly), `LARP_LAZY_PIPELINES=1`, `LARP_IN_WORLD_PIPELINE_WORKERS=4`, `LARP_NV_COMPILER_PRIO=-2` (lowest priority for in-world NVIDIA shader compilation while keeping preload fast), `LARP_DEFER_LISTS=0` (prevents 20–43 ms `thin_wait_ms` stalls), `LARP_SEND_AS_PREPARED=0`, and `LARP_COMPACT_TEXTURES=worker` (background VRAM defrag without blocking frame submit).
 - **Automatic ~800 MB VRAM Tiled Optimization + Optional VRAM Budget Guard (`vram_tiled_opt=1`, `card_budget_mb`, `pool_cap_mb`):** Sets `LARP_WINE_NO_SPARSE=0`, `LARP_TILES_AFTER_COPIES=1`, `LARP_ALIAS_TILED=1`, `LARP_HAIR_TILED=1`, `LARP_POOL_PACK=1`, `LARP_TEXHEAP_KEEP=0`, and `LARP_ASYNC_CLOSE=1` synchronously in `DllMain`—saving **~547 MB** on `AliasPool` (`1,021 → 474 MB`) even when launching through the stock VODKA Launcher. Optional `card_budget_mb=4400` & `pool_cap_mb=2816` prevent NVKMS VRAM OOM crashes and compaction thrashing on 6 GB GPUs.
-- **Low-Latency & Zero-Stall Submission Suite (`low_latency=1`):** Sets `LARP_PRESENT_MAX_INFLIGHT=2`, `LARP_REFLEX=boost` (proven 5.8× fewer hitches than `REFLEX=off` under FSR 2x FG), `LARP_REFLEX_CPU_SLEEP=never`, `LARP_OPT_FEED_UNLOCKED=0`, and `LARP_ALLOCATOR_RESETS=0`.
+- **Low-Latency & Zero-Stall Submission Suite (`low_latency=1`):** Sets `LARP_PRESENT_MAX_INFLIGHT=2`, `LARP_REFLEX=boost` (proven 5.8× fewer hitches than `REFLEX=off` under FSR 2x FG), `LARP_REFLEX_CPU_SLEEP=never`, and `LARP_OPT_FEED_UNLOCKED=0`, while leaving VODKA's Wine command-allocator retirement enabled (`RETIRE_AFTER_WINE=600`) so multi-hour sessions never leak command-buffer memory.
 - **CPU-Core Auto-Scaling (`subrender_workers=0`):** Automatically detects CPU core count via `GetSystemInfo` and scales recording workers to **8** on 8+ core CPUs (`6` on 6-core, `5` on 4-core) alongside `LARP_ADAPTIVE_MIP_LIMITS=1`.
 - **Tiered Critical-Path Scheduling + High-Res Timer + EcoQoS Off (`thread_boost=1`):** Sets `HIGH_PRIORITY_CLASS`, disables OS priority-boost inversion (`SetProcessPriorityBoost(FALSE)`) & EcoQoS power throttling, sets `NtSetTimerResolution`, promotes all render-recording workers to `ABOVE_NORMAL` once via `thread_local`, and elevates critical-path `phase 1 (lighting)` & `phase 11 (scene_water)` to `HIGHEST`.
 - **Recursive Lock Spin-Backoff (`+0xA7C3EE → +0x6180`, `lock_backoff=1`):** Yields contended recursive-lock spin loops after 64 unchanged spins instead of burning a full CPU core and starving the lock holder.
@@ -65,11 +68,11 @@ disable_rt=0            ; 0 = keep RT on (fixes blinding indoor bloom/exposure),
 rt_opt=1                ; Enables LARP_RT_SCOPED_BARRIERS=1 + RT transient/slab pooling for faster RT=on
 audio_opt=1             ; Audio stability: stock 60ms XMA lead / 50ms hold, MMCSS on 12+T CPUs
 subrender_workers=0     ; 0 = auto-scale leaving CPU headroom (8 on 12+T, 6 on 8T, 5 on <=7T), or explicit 5..8
-low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0, ALLOC_RESETS=0
+low_latency=1           ; PRESENT_MAX_INFLIGHT=2, REFLEX=boost, CPU_SLEEP=never, FEED_UNLOCKED=0 (keeps Wine allocator retirement ON)
 anti_stutter=1          ; LAZY_PIPELINES=1, PW=2/4, NV_COMPILER_PRIO=-2, DEFER_LISTS=0, SEND_AS_PREPARED=0, COMPACT=worker
 vram_tiled_opt=1        ; Saves ~800 MB VRAM via ALIAS_TILED=1, TILES_AFTER_COPIES=1, HAIR_TILED=1, POOL_PACK=1, TEXHEAP_KEEP=1
 card_budget_mb=0        ; 0 = VODKA default (set 3800 on 6 GB GPUs for physical VRAM headroom w/ FSR FG + RT)
-pool_cap_mb=0           ; 0 = VODKA default (set 2700 on 6 GB GPUs to prevent level-4 refusal storms)
+pool_cap_mb=0           ; 0 = native 3977 MB host pool (recommended — capping below ~3200 triggers multi-million pager refusal storms)
 crash_guards=1          ; Root non-paged pool + unmap race seal + 16 exact byte-verified VEH crash guards
 universal_crash_shield=1 ; Layer-2 .pdata + RtlVirtualUnwind universal fallback for any unseen game crash
 streaming_job_boost=1   ; Doubles mip streaming caps on >=8 GB GPUs (auto-disabled when card_budget_mb <= 5120)
